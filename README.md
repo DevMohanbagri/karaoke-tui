@@ -84,7 +84,6 @@ Recordings toggled with `[R]` are automatically mixed and saved to:
 | `V` | Toggle Reference Mode (hear original vocals at exact timestamp; scoring paused) |
 | `R` | Start / Stop vocal + backing recording (saved to `~/karaoke-recordings/`) |
 | `←` / `→` (or `A` / `D`) | Seek `-5s` / `+5s` |
-| `[` / `]` | Shift lyrics sync `-0.5s` earlier / `+0.5s` later (saved per song) |
 | `Q` | Quit, finalize any active recording, and show session summary |
 
 ## Disclaimer
