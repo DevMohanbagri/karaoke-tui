@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "karaoke-tui"
+version = "0.2.0"
+description = "Ultra-lightweight terminal karaoke player with jitter-free audio, LRCLIB synced subtitles, and live pitch indicator."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy>=1.26,<3",
+    "scipy>=1.13",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "rich>=13.9",
+    "typer>=0.12",
+    "ytmusicapi>=1.8",
+    "yt-dlp>=2024.10",
+]
+
+[project.optional-dependencies]
+separate = [
+    "audio-separator>=0.20",
+    "audioread>=3.0",
+    "onnxruntime>=1.19",
+]
+dev = [
+    "pytest>=8.3",
+]
+
+[project.scripts]
+karaoke = "karaoke_tui.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/karaoke_tui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

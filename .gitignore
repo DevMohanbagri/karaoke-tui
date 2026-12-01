@@ -1,0 +1,32 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & build artifacts
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+
+# Local audio files, lyrics caches, and temporary files
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.opus
+*.webm
+*.lrc
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
