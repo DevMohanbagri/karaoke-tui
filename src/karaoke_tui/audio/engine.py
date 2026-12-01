@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,12 +25,13 @@ from karaoke_tui.audio.io import (
     resolve_output_sample_rate,
 )
 from karaoke_tui.audio.pitch import FastYinDetector
+from karaoke_tui.audio.recorder import SessionRecorder
+from karaoke_tui.audio.scoring import HybridPitchScorer
 from karaoke_tui.models import (
     LivePitch,
     LyricsData,
     ReferencePitch,
     SessionSummary,
-    pitch_diff_cents,
 )
 
 
@@ -50,10 +50,36 @@ class EngineSnapshot:
     vocal_active: bool = True
     phrase_accuracy_pct: float | None = None
     session_accuracy_pct: float = 0.0
+    reference_mode: bool = False
+    has_reference_audio: bool = False
+    recording_state: str = "off"
 
 
 class AudioEngine:
     """Jitter-free backing playback + decoupled ~18 Hz read-only mic pitch tracker."""
+
+    @staticmethod
+    def _prepare_stereo_buffer(audio: np.ndarray, target_samples: int | None = None) -> np.ndarray:
+        """Convert audio to contiguous pre-limited stereo float32 (optionally matched to length)."""
+        buf = np.asarray(audio, dtype=np.float32)
+        if buf.ndim == 1:
+            buf = np.column_stack([buf, buf])
+        elif buf.shape[1] > 2:
+            buf = buf[:, :2]
+
+        if target_samples is not None and len(buf) != target_samples:
+            if len(buf) > target_samples:
+                buf = buf[:target_samples]
+            else:
+                padded = np.zeros((target_samples, 2), dtype=np.float32)
+                if len(buf) > 0:
+                    padded[: len(buf)] = buf
+                buf = padded
+
+        peak = float(np.max(np.abs(buf))) if buf.size else 0.0
+        if peak > 0.95:
+            buf = buf * (0.95 / peak)
+        return np.ascontiguousarray(buf, dtype=np.float32)
 
     def __init__(
         self,
@@ -67,24 +93,23 @@ class AudioEngine:
         enable_mic: bool = True,
         blocksize: int = 4096,
         pitch_hz: float = 18.0,
-        phrase_window_s: float = 5.5,
+        phrase_window_s: float = 5.0,
         headless: bool = False,
+        reference_audio: np.ndarray | None = None,
+        recordings_dir: Path | None = None,
     ) -> None:
-        buf = np.asarray(playback_audio, dtype=np.float32)
-        if buf.ndim == 1:
-            buf = np.column_stack([buf, buf])
-        elif buf.shape[1] > 2:
-            buf = buf[:, :2]
-
         # Pre-limit once so the real-time output callback does pure memcpy only
-        peak = float(np.max(np.abs(buf))) if buf.size else 0.0
-        if peak > 0.95:
-            buf = buf * (0.95 / peak)
-        self._mix = np.ascontiguousarray(buf, dtype=np.float32)
+        self._mix = self._prepare_stereo_buffer(playback_audio)
 
         self.output_sr = int(output_sr)
         self.total_samples = len(self._mix)
         self.duration = self.total_samples / float(self.output_sr) if self.output_sr else 0.0
+        self._reference_mix: np.ndarray | None = (
+            self._prepare_stereo_buffer(reference_audio, target_samples=self.total_samples)
+            if reference_audio is not None
+            else None
+        )
+        self._reference_mode = False
         self.reference = reference
         self.lyrics = lyrics
         self.song_title = song_title
@@ -111,18 +136,22 @@ class AudioEngine:
         self._mic_lock = threading.Lock()
         self._mic_ring = np.zeros(self._detector.input_frame_size, dtype=np.float32)
         self._mic_active = False
+        self._lyrics_offset = 0.0
 
-        # Voice-only & localized rolling phrase accuracy state
+        # Voice-only hybrid pitch accuracy state
         self._stats_lock = threading.Lock()
         self._latest_pitch: LivePitch | None = None
         self._latest_target_midi: float | None = None
         self._vocal_active = True
-        self._scored_frames = 0
-        self._hit_frames = 0
-        self._voiced_frames = 0
-        self._cents_errors: list[float] = []
-        self._phrase_window: deque[tuple[float, bool]] = deque()
-        self._last_phrase_acc: float | None = None
+        self._scorer = HybridPitchScorer(phrase_window_s=self.phrase_window_s)
+        self._recorder = SessionRecorder(
+            song_title=self.song_title,
+            output_sr=self.output_sr,
+            input_sr=self.input_sr,
+            inst_mix=self._mix,
+            ref_mix=self._reference_mix,
+            recordings_dir=recordings_dir,
+        )
 
         self._out_stream: sd.OutputStream | None = None
         self._in_stream: sd.InputStream | None = None
@@ -135,6 +164,7 @@ class AudioEngine:
         cls,
         backing_path: Path,
         vocals_path: Path | None = None,
+        original_path: Path | None = None,
         guide_gain: float = 0.0,
         backing_gain: float = 0.90,
         reference: ReferencePitch | None = None,
@@ -150,10 +180,25 @@ class AudioEngine:
         mix, sr = load_audio(backing_path, target_sr=out_sr, mono=False)
         mix = mix * float(backing_gain)
 
-        if vocals_path is not None and vocals_path.exists() and guide_gain > 0.001:
-            vox, _ = load_audio(vocals_path, target_sr=sr, mono=False)
-            n = min(len(mix), len(vox))
-            mix[:n] += vox[:n] * float(guide_gain)
+        vox_audio: np.ndarray | None = None
+        if vocals_path is not None and vocals_path.exists() and (guide_gain > 0.001 or original_path is None):
+            vox_audio, _ = load_audio(vocals_path, target_sr=sr, mono=False)
+            if guide_gain > 0.001:
+                n = min(len(mix), len(vox_audio))
+                mix[:n] += vox_audio[:n] * float(guide_gain)
+
+        ref_mix: np.ndarray | None = None
+        if (
+            original_path is not None
+            and original_path.exists()
+            and original_path.resolve() != backing_path.resolve()
+        ):
+            orig, _ = load_audio(original_path, target_sr=sr, mono=False)
+            ref_mix = orig * float(backing_gain)
+        elif vox_audio is not None and guide_gain <= 0.001:
+            ref_mix = mix.copy()
+            n = min(len(ref_mix), len(vox_audio))
+            ref_mix[:n] += vox_audio[:n] * float(backing_gain)
 
         return cls(
             playback_audio=mix,
@@ -166,6 +211,7 @@ class AudioEngine:
             enable_mic=enable_mic,
             blocksize=blocksize,
             headless=headless,
+            reference_audio=ref_mix,
         )
 
     def start(self, auto_play: bool = True) -> None:
@@ -221,6 +267,8 @@ class AudioEngine:
         self._stop_event.set()
         with self._lock:
             self._playing = False
+            stop_pos = self._pos
+        self._recorder.on_pause(stop_pos)
 
         if self._out_stream is not None:
             try:
@@ -245,29 +293,111 @@ class AudioEngine:
 
     def toggle_pause(self) -> bool:
         with self._lock:
+            old_pos = self._pos
             if self._finished:
                 self._pos = 0
                 self._finished = False
                 self._playing = True
+                restarted = True
             else:
                 self._playing = not self._playing
+                restarted = False
+            pos = self._pos
+            playing = self._playing
+            ref_mode = self._reference_mode
             self._last_cb_mono = time.monotonic()
-            return self._playing
+        if restarted:
+            self._recorder.on_seek(old_pos=old_pos, new_pos=pos, playing=True, reference_mode=ref_mode)
+        elif playing:
+            self._recorder.on_resume(pos, ref_mode)
+        else:
+            self._recorder.on_pause(pos)
+        return playing
+
+    def toggle_reference_mode(self) -> bool:
+        """Seamlessly swap between Karaoke Mode (instrumental) and Reference Mode (original vocals).
+
+        Preserves the exact playback sample cursor (`self._pos`) and play/pause state with zero
+        audio stream restarts. Returns the new `reference_mode` boolean.
+        """
+        with self._lock:
+            if self._reference_mix is None:
+                return False
+            self._reference_mode = not self._reference_mode
+            active = self._reference_mode
+            pos = self._pos
+            playing = self._playing
+            if not active:
+                self._detector.reset()
+        self._recorder.on_reference_mode_change(pos_sample=pos, playing=playing, reference_mode=active)
+        if not active:
+            with self._stats_lock:
+                self._scorer.reset_contour_step()
+        return active
+
+    def toggle_recording(self) -> str:
+        """Toggle `[R]` vocal + backing track recording. Returns `'recording'`, `'paused'`, or `'off'`."""
+        with self._lock:
+            pos = self._pos
+            playing = self._playing
+            ref_mode = self._reference_mode
+        if self._recorder.armed:
+            self._recorder.stop(pos_sample=pos, blocking=False)
+            return "off"
+        self._recorder.start(pos_sample=pos, playing=playing, reference_mode=ref_mode)
+        return self._recorder.recording_state(playing)
+
+    def finalize_recordings(self) -> list[Path]:
+        """Finish any active recording and wait for FFmpeg mixing to save to ~/karaoke-recordings."""
+        with self._lock:
+            pos = self._pos
+        return self._recorder.finalize_all(pos_sample=pos)
+
+    def recording_notice(self) -> tuple[int, str]:
+        return self._recorder.notice_info()
+
+    @property
+    def recording_armed(self) -> bool:
+        return self._recorder.armed
+
+    @property
+    def _scored_frames(self) -> int:
+        with self._stats_lock:
+            return self._scorer.scored_frames
+
+    @property
+    def has_reference_audio(self) -> bool:
+        return self._reference_mix is not None
+
+    @property
+    def reference_mode(self) -> bool:
+        with self._lock:
+            return self._reference_mode
 
     def seek(self, seconds: float) -> float:
         with self._lock:
+            old_pos = self._pos
             clamped = max(0.0, min(self.duration, float(seconds)))
             self._pos = int(clamped * self.output_sr)
             self._finished = False
             self._last_cb_mono = time.monotonic()
             self._detector.reset()
-            new_t = self._pos / float(self.output_sr)
+            new_pos = self._pos
+            playing = self._playing
+            ref_mode = self._reference_mode
+            new_t = new_pos / float(self.output_sr)
+        self._recorder.on_seek(old_pos=old_pos, new_pos=new_pos, playing=playing, reference_mode=ref_mode)
         with self._stats_lock:
-            self._phrase_window.clear()
+            self._scorer.reset_rolling()
         return new_t
 
     def seek_relative(self, delta_seconds: float) -> float:
         return self.seek(self.song_time + delta_seconds)
+
+    def set_lyrics_offset(self, offset_s: float) -> None:
+        """Update live lyrics timing offset in seconds (negative = earlier, positive = later)."""
+        with self._lock:
+            self._lyrics_offset = max(-30.0, min(30.0, float(offset_s)))
 
     def _is_vocal_section(self, song_time: float, target_midi: float | None) -> bool:
         """Return True only during active vocal sections (skips instrumental intros/breaks/outros)."""
@@ -279,16 +409,18 @@ class AudioEngine:
 
         # No vocal stem (e.g., direct karaoke track): fall back to synced lyrics timing
         if self.lyrics is not None and self.lyrics.has_synced:
+            with self._lock:
+                lyric_t = max(0.0, song_time - self._lyrics_offset)
             active_line = None
             for line in self.lyrics.lines:
-                if line.time <= song_time:
+                if line.time <= lyric_t:
                     active_line = line
                 else:
                     break
             if active_line is None or not active_line.text.strip():
                 return False
             # Cap trailing silence after a line if there is a long interlude or outro
-            elapsed_in_line = song_time - active_line.time
+            elapsed_in_line = lyric_t - active_line.time
             if active_line.end_time is None:
                 return elapsed_in_line <= 10.0
             span = active_line.end_time - active_line.time
@@ -299,47 +431,29 @@ class AudioEngine:
         return True
 
     def _record_pitch_frame(self, sample: LivePitch, song_time: float, playing: bool) -> None:
-        """Score a live pitch frame using strict voice-only gating and a rolling ~5.5s phrase window."""
+        """Delegate live pitch frame scoring to the lenient hybrid pitch accuracy engine."""
+        with self._lock:
+            ref_mode = self._reference_mode
+
         target = self.reference.target_midi_at(song_time) if self.reference is not None else None
         vocal_active = self._is_vocal_section(song_time, target)
-
-        is_human_voice = (
-            sample.voiced
-            and sample.rms >= self._detector.rms_threshold
-            and sample.confidence >= self._detector.min_confidence
-        )
 
         with self._stats_lock:
             self._latest_pitch = sample
             self._latest_target_midi = target
             self._vocal_active = vocal_active
-
-            # Prune rolling phrase window entries outside [song_time - phrase_window_s, song_time]
-            while self._phrase_window and (
-                self._phrase_window[0][0] > song_time + 0.5
-                or (song_time - self._phrase_window[0][0]) > self.phrase_window_s
-            ):
-                self._phrase_window.popleft()
-
-            # Dual-gate: score ONLY when vocals are active AND a real human voice is detected
-            if playing and vocal_active and is_human_voice:
-                self._voiced_frames += 1
-                self._scored_frames += 1
-
-                if target is not None:
-                    err = pitch_diff_cents(sample.midi, target, octave_agnostic=True)
-                    is_hit = abs(err) <= 50.0
-                else:
-                    err = sample.cents
-                    is_hit = abs(err) <= 35.0
-
-                self._cents_errors.append(err)
-                if is_hit:
-                    self._hit_frames += 1
-
-                self._phrase_window.append((song_time, is_hit))
-                hits_in_window = sum(1 for _, hit in self._phrase_window if hit)
-                self._last_phrase_acc = 100.0 * hits_in_window / len(self._phrase_window)
+            if ref_mode:
+                return
+            self._scorer.evaluate_frame(
+                sample,
+                song_time,
+                reference=self.reference,
+                playing=playing,
+                reference_mode=ref_mode,
+                vocal_active=vocal_active,
+                rms_threshold=self._detector.rms_threshold,
+                min_confidence=self._detector.min_confidence,
+            )
 
     @property
     def song_time(self) -> float:
@@ -359,6 +473,7 @@ class AudioEngine:
             playing = self._playing
             finished = self._finished
             xruns = self._xruns
+            ref_mode = self._reference_mode
             if t > self._max_time_reached:
                 self._max_time_reached = t
 
@@ -367,15 +482,10 @@ class AudioEngine:
 
         with self._stats_lock:
             pitch = self._latest_pitch
-            scored = self._scored_frames
-            hits = self._hit_frames
-            if self._phrase_window:
-                w_hits = sum(1 for _, h in self._phrase_window if h)
-                phrase_acc: float | None = 100.0 * w_hits / len(self._phrase_window)
-            else:
-                phrase_acc = self._last_phrase_acc
+            scored = self._scorer.scored_frames
+            phrase_acc = self._scorer.phrase_accuracy(t)
+            session_acc = self._scorer.session_accuracy()
 
-        session_acc = (100.0 * hits / scored) if scored > 0 else 0.0
         return EngineSnapshot(
             song_time=t,
             duration=self.duration,
@@ -390,18 +500,21 @@ class AudioEngine:
             vocal_active=vocal_active,
             phrase_accuracy_pct=phrase_acc,
             session_accuracy_pct=session_acc,
+            reference_mode=ref_mode,
+            has_reference_audio=self._reference_mix is not None,
+            recording_state=self._recorder.recording_state(playing),
         )
 
     def build_summary(self) -> SessionSummary:
         with self._lock:
             played = max(self._max_time_reached, self._pos / float(self.output_sr) if self.output_sr else 0.0)
         with self._stats_lock:
-            scored = self._scored_frames
-            hits = self._hit_frames
-            voiced = self._voiced_frames
-            errors = list(self._cents_errors)
+            scored = self._scorer.scored_frames
+            hits = self._scorer.hit_frames
+            voiced = self._scorer.voiced_frames
+            acc = self._scorer.session_accuracy()
+            errors = self._scorer.cents_errors
 
-        acc = (100.0 * hits / scored) if scored > 0 else 0.0
         avg_off = float(np.mean(errors)) if errors else 0.0
 
         if scored == 0:
@@ -428,6 +541,7 @@ class AudioEngine:
             avg_cents_offset=avg_off,
             grade=grade,
             has_reference=self.reference is not None and bool(self.reference.times),
+            saved_recordings=self._recorder.saved_recordings,
         )
 
     def _output_callback(
@@ -444,18 +558,21 @@ class AudioEngine:
         with self._lock:
             playing = self._playing
             pos = self._pos
+            ref_mode = self._reference_mode
 
         if not playing or pos >= self.total_samples:
             outdata.fill(0.0)
             return
 
+        buf = self._reference_mix if (ref_mode and self._reference_mix is not None) else self._mix
+
         avail = self.total_samples - pos
         if avail >= frames:
-            outdata[:] = self._mix[pos : pos + frames]
+            outdata[:] = buf[pos : pos + frames]
             new_pos = pos + frames
             finished_now = new_pos >= self.total_samples
         else:
-            outdata[:avail] = self._mix[pos : pos + avail]
+            outdata[:avail] = buf[pos : pos + avail]
             outdata[avail:] = 0.0
             new_pos = self.total_samples
             finished_now = True
@@ -474,8 +591,9 @@ class AudioEngine:
         _time_info,
         _status: sd.CallbackFlags,
     ) -> None:
-        """Read-only mic callback: updates ring buffer only, never touches output."""
+        """Read-only mic callback: updates ring buffer and non-blocking recorder queue only."""
         mic = indata[:, 0] if indata.ndim > 1 else indata
+        self._recorder.push_mic_chunk_nonblocking(mic)
         n = len(mic)
         ring_len = len(self._mic_ring)
         with self._mic_lock:

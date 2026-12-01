@@ -1,4 +1,4 @@
-"""Lightweight YouTube Music search (ytmusicapi), yt-dlp caching, and native lyrics fallback."""
+"""YouTube Music official-song search (ytmusicapi), per-video_id yt-dlp cache, and native lyrics."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def sanitize_video_id(video_id: str) -> str:
 
 
 def _extract_video_id(item: dict[str, Any]) -> str:
-    """Extract a valid video ID across ytmusicapi song/video/playlist result shapes."""
+    """Extract a valid video ID across ytmusicapi song result shapes."""
     candidates = [
         item.get("videoId"),
         item.get("id"),
@@ -48,16 +48,27 @@ class YTMusicTrack:
     artist: str
     duration_seconds: int
     duration_text: str
-    is_karaoke: bool = False
 
 
 def get_yt_cache_dir(create: bool = True) -> Path:
-    """Return local YouTube audio cache directory (`~/.cache/karaoke`)."""
+    """Return local YouTube audio/stem cache root (`~/.cache/karaoke`)."""
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     path = base / "karaoke"
     if create:
         path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def get_track_cache_dir(video_id: str, cache_root: Path | None = None, create: bool = True) -> Path:
+    """Return strict per-track cache directory `~/.cache/karaoke/<video_id>/`."""
+    safe_id = sanitize_video_id(video_id)
+    root = (cache_root or get_yt_cache_dir(create=create)).resolve()
+    track_dir = (root / safe_id).resolve()
+    if track_dir.parent != root:
+        raise ValueError(f"Unsafe track cache path for {video_id!r}")
+    if create:
+        track_dir.mkdir(parents=True, exist_ok=True)
+    return track_dir
 
 
 def _parse_duration_seconds(item: dict[str, Any]) -> tuple[int, str]:
@@ -88,43 +99,25 @@ def _extract_artists(item: dict[str, Any]) -> str:
     return ", ".join(names) if names else "Unknown Artist"
 
 
-def search_ytmusic(
-    query: str,
-    *,
-    karaoke_mode: bool = False,
-    limit: int = 8,
-) -> list[YTMusicTrack]:
-    """Search YouTube Music without authentication or API keys."""
+def search_ytmusic(query: str, *, limit: int = 8) -> list[YTMusicTrack]:
+    """Search YouTube Music for official songs only (unauthenticated, no API key required)."""
     from ytmusicapi import YTMusic
 
     q = query.strip()
     if not q:
         return []
 
-    search_q = q
-    if karaoke_mode and "karaoke" not in q.lower() and "instrumental" not in q.lower():
-        search_q = f"{q} karaoke instrumental"
-
     yt = YTMusic()
     raw_items: list[dict[str, Any]] = []
-
-    if karaoke_mode:
-        # Karaoke instrumentals appear under both videos and songs on YouTube Music
-        for flt in ("videos", "songs"):
-            try:
-                raw_items.extend(yt.search(search_q, filter=flt, limit=limit))
-            except Exception:
-                continue
-    else:
+    try:
+        raw_items.extend(yt.search(q, filter="songs", limit=limit))
+    except Exception:
+        pass
+    if not raw_items:
         try:
-            raw_items.extend(yt.search(search_q, filter="songs", limit=limit))
+            raw_items.extend(yt.search(q, limit=limit))
         except Exception:
             pass
-        if not raw_items:
-            try:
-                raw_items.extend(yt.search(search_q, limit=limit))
-            except Exception:
-                pass
 
     tracks: list[YTMusicTrack] = []
     seen: set[str] = set()
@@ -144,7 +137,6 @@ def search_ytmusic(
                 artist=_extract_artists(item),
                 duration_seconds=dur_sec,
                 duration_text=dur_text,
-                is_karaoke=karaoke_mode,
             )
         )
         if len(tracks) >= limit:
@@ -152,62 +144,8 @@ def search_ytmusic(
     return tracks
 
 
-def find_matching_official_track(
-    query: str,
-    *,
-    target_duration: float = 0.0,
-    exclude_video_id: str = "",
-) -> YTMusicTrack | None:
-    """Find the best matching official vocal track on YouTube Music for a karaoke song.
-
-    Prefers non-karaoke official song results with duration closest to `target_duration`
-    so the extracted vocal pitch contour aligns cleanly with the karaoke backing track.
-    """
-    cleaned = re.sub(
-        r"\b(?:karaoke|instrumental|backing\s+track|minus\s+one|without\s+vocals?|lyrics)\b",
-        " ",
-        query or "",
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        return None
-
-    try:
-        candidates = search_ytmusic(cleaned, karaoke_mode=False, limit=6)
-    except Exception:
-        return None
-
-    filtered: list[YTMusicTrack] = []
-    for tr in candidates:
-        if exclude_video_id and tr.video_id == exclude_video_id:
-            continue
-        title_low = tr.title.lower()
-        if any(tok in title_low for tok in ("karaoke", "instrumental", "minus one")):
-            continue
-        filtered.append(tr)
-
-    if not filtered:
-        return None
-
-    if target_duration > 0.0:
-        ranked = sorted(
-            enumerate(filtered),
-            key=lambda pair: (
-                0
-                if (pair[1].duration_seconds > 0 and abs(pair[1].duration_seconds - target_duration) <= 30.0)
-                else 1,
-                abs(pair[1].duration_seconds - target_duration) if pair[1].duration_seconds > 0 else 9999.0,
-                pair[0],
-            ),
-        )
-        return ranked[0][1]
-
-    return filtered[0]
-
-
 def find_cached_track_audio(video_id: str, cache_dir: Path | None = None) -> Path | None:
-    """Return cached audio path for `video_id` if already downloaded."""
+    """Return cached audio path for `video_id` in `~/.cache/karaoke/<video_id>/` (or legacy flat cache)."""
     try:
         safe_id = sanitize_video_id(video_id)
     except ValueError:
@@ -215,6 +153,17 @@ def find_cached_track_audio(video_id: str, cache_dir: Path | None = None) -> Pat
     root = (cache_dir or get_yt_cache_dir(create=False)).resolve()
     if not root.exists():
         return None
+
+    # Preferred per-video subdirectory: ~/.cache/karaoke/<video_id>/<video_id>.<ext>
+    sub = (root / safe_id).resolve()
+    if sub.parent == root and sub.is_dir():
+        for ext in _AUDIO_EXTS:
+            for name in (f"source{ext}", f"{safe_id}{ext}"):
+                cand = (sub / name).resolve()
+                if cand.parent == sub and cand.exists() and cand.stat().st_size > 0:
+                    return cand
+
+    # Legacy flat cache fallback: ~/.cache/karaoke/<video_id>.<ext>
     for ext in _AUDIO_EXTS:
         candidate = (root / f"{safe_id}{ext}").resolve()
         if candidate.parent == root and candidate.exists() and candidate.stat().st_size > 0:
@@ -228,7 +177,7 @@ def download_track(
     cache_dir: Path | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> Path:
-    """Download and cache a YouTube Music track locally using yt-dlp."""
+    """Download and cache an official YouTube Music track under `~/.cache/karaoke/<video_id>/`."""
     safe_id = sanitize_video_id(track.video_id)
     root = (cache_dir or get_yt_cache_dir(create=True)).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -239,8 +188,9 @@ def download_track(
             on_progress(f"Using cached audio for {track.title}...")
         return cached
 
+    track_dir = get_track_cache_dir(safe_id, cache_root=root, create=True)
     url = f"https://music.youtube.com/watch?v={safe_id}"
-    out_tmpl = str(root / f"{safe_id}.%(ext)s")
+    out_tmpl = str(track_dir / f"{safe_id}.%(ext)s")
 
     if on_progress:
         on_progress(f"Downloading audio: {track.title}...")
@@ -284,10 +234,10 @@ def download_track(
 
     downloaded = find_cached_track_audio(safe_id, cache_dir=root)
     if downloaded is None:
-        for candidate in sorted(root.glob(f"{safe_id}.*")):
+        for candidate in sorted(track_dir.glob(f"{safe_id}.*")):
             resolved = candidate.resolve()
             if (
-                resolved.parent == root
+                resolved.parent == track_dir
                 and candidate.suffix not in (".json", ".lrc", ".part")
                 and candidate.stat().st_size > 0
             ):
@@ -297,8 +247,8 @@ def download_track(
     if downloaded is None:
         raise RuntimeError(f"Download completed but cached audio file for {safe_id} was not found.")
 
-    meta_path = (root / f"{safe_id}.meta.json").resolve()
-    if meta_path.parent == root:
+    meta_path = (track_dir / f"{safe_id}.meta.json").resolve()
+    if meta_path.parent == track_dir:
         try:
             meta_path.write_text(
                 json.dumps(
@@ -307,7 +257,6 @@ def download_track(
                         "title": track.title,
                         "artist": track.artist,
                         "duration_seconds": track.duration_seconds,
-                        "is_karaoke": track.is_karaoke,
                     }
                 ),
                 encoding="utf-8",
@@ -341,7 +290,7 @@ def fetch_ytmusic_lyrics(
         if not vid and query.strip():
             hits = yt.search(query.strip(), filter="songs", limit=1)
             if hits and isinstance(hits[0], dict):
-                vid = str(hits[0].get("videoId") or "").strip()
+                vid = _extract_video_id(hits[0])
         if not vid:
             return None, None
 
@@ -362,7 +311,6 @@ def fetch_ytmusic_lyrics(
         if not raw_lyrics:
             return None, None
 
-        # Timestamped lyrics list returned when hasTimestamps=True
         if data.get("hasTimestamps") and isinstance(raw_lyrics, list):
             lrc_lines: list[str] = []
             for entry in raw_lyrics:

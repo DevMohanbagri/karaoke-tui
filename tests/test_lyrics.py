@@ -10,9 +10,12 @@ from karaoke_tui.lyrics import (
     clean_search_text,
     find_local_lrc,
     get_lyric_window,
+    load_lyrics_offset,
     parse_lrc_text,
     resolve_lyrics,
+    save_lyrics_offset,
 )
+from karaoke_tui.matching import extract_clean_title_artist, script_preference_tier
 
 
 def test_parse_lrc_and_lyric_window() -> None:
@@ -68,6 +71,100 @@ def test_find_local_lrc(tmp_path: Path) -> None:
 def test_clean_search_text() -> None:
     assert clean_search_text("Baarish - Yaariyan - PagalNew ") == "Baarish Yaariyan"
     assert clean_search_text("Song_Name (Official Video) [320kbps]") == "Song Name"
+    assert clean_search_text("Tum Hi Ho (Male Key) [HD] Karaoke with Lyrics") == "Tum Hi Ho"
+
+    title, artist = extract_clean_title_artist(
+        "Dillagi Lyrics | Rahat Fateh Ali Khan | Huma Qureshi, Vidyut Jammwal |",
+        "Superhit Music",
+    )
+    assert title == "Dillagi"
+    assert artist == "Rahat Fateh Ali Khan"
+
+
+def test_strict_duration_and_title_rejection_prevents_wrong_song(tmp_path: Path, monkeypatch) -> None:
+    audio = tmp_path / "NTQPzvRrg5k.m4a"
+    audio.write_bytes(b"fake")
+
+    monkeypatch.setattr(lyrics_mod, "search_simpmusic", lambda **kwargs: [])
+    monkeypatch.setattr(lyrics_mod, "fetch_ytmusic_lyrics", lambda **kwargs: (None, None))
+
+    # Candidate 1: 15-minute Urdu Qawwali (>15s off -> MUST reject)
+    # Candidate 2: Completely wrong song matching duration (low title sim -> MUST reject)
+    # Candidate 3: Exact 300s Hinglish Dillagi (MUST accept)
+    monkeypatch.setattr(
+        lyrics_mod,
+        "search_lrclib",
+        lambda q, timeout=8.0: [
+            {
+                "trackName": "Tumhe Dillagi",
+                "artistName": "Nusrat Fateh Ali Khan",
+                "duration": 910.0,
+                "syncedLyrics": "[00:53.15] تمہیں دل لگی بھول جانی پڑے گی\n",
+            },
+            {
+                "trackName": "Completely Unrelated Song",
+                "artistName": "Random Artist",
+                "duration": 300.0,
+                "syncedLyrics": "[00:05.00] Wrong lyrics here\n",
+            },
+            {
+                "trackName": "Dillagi",
+                "artistName": "Rahat Fateh Ali Khan",
+                "duration": 299.0,
+                "syncedLyrics": "[00:27.90] Tumhe Dillagi Bhool Jani Padegi\n",
+            },
+        ],
+    )
+
+    res = resolve_lyrics(
+        audio,
+        title="TUMHAIN DILLAGI BHOOL JAANI KARAOKE RAHAT FATEH ALI KHAN || Huma Qureshi",
+        artist="Mahmood Babar Introducing Video Karaoke",
+        duration=300.0,
+        query="dillagi lyrics",
+        cache_dir=tmp_path,
+        cache_key="NTQPzvRrg5k",
+    )
+    assert res.has_synced
+    assert res.lines[0].text == "Tumhe Dillagi Bhool Jani Padegi"
+    assert (tmp_path / "NTQPzvRrg5k.lrc").exists()
+    assert script_preference_tier("تمہیں دل لگی") == 2
+
+    # When ONLY mismatched candidates exist -> return clean empty state (never a random song!)
+    audio2 = tmp_path / "nomatch1234.m4a"
+    audio2.write_bytes(b"fake")
+    monkeypatch.setattr(
+        lyrics_mod,
+        "search_lrclib",
+        lambda q, timeout=8.0: [
+            {
+                "trackName": "Totally Different Track",
+                "artistName": "Other Singer",
+                "duration": 240.0,
+                "syncedLyrics": "[00:01.00] Wrong song\n",
+            }
+        ],
+    )
+    none_res = resolve_lyrics(
+        audio2,
+        title="My Rare Song",
+        artist="My Artist",
+        duration=240.0,
+        cache_dir=tmp_path,
+        cache_key="nomatch1234",
+    )
+    assert not none_res.has_synced
+    assert not none_res.has_plain
+    assert none_res.source == "none"
+
+
+def test_per_song_lyrics_sync_offset_persistence(tmp_path: Path) -> None:
+    assert load_lyrics_offset(tmp_path, "vid_abc123") == 0.0
+    saved = save_lyrics_offset(tmp_path, "vid_abc123", -1.5)
+    assert saved is not None and saved.exists()
+    assert load_lyrics_offset(tmp_path, "vid_abc123") == -1.5
+    # Different song key stays completely isolated
+    assert load_lyrics_offset(tmp_path, "vid_other9") == 0.0
 
 
 def test_lrclib_prefers_latin_over_devanagari(tmp_path: Path, monkeypatch) -> None:

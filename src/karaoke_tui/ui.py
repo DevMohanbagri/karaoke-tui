@@ -13,7 +13,7 @@ import threading
 import time
 import tty
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -199,12 +199,15 @@ def _build_sing_cue(
     vocal_active: bool,
     has_target: bool,
     loading_target: bool = False,
+    ref_not_found: bool = False,
 ) -> tuple[Text, bool]:
     """Return `(cue_text, is_singing_now)` using synced .lrc timestamps & vocal state."""
     if has_target:
         mode_tag = ""
     elif loading_target:
         mode_tag = "  ·  Loading target pitch..."
+    elif ref_not_found:
+        mode_tag = "  ·  No matching reference pitch (Tuner)"
     else:
         mode_tag = "  ·  Tuner Mode"
 
@@ -425,7 +428,7 @@ def _render_lyrics_stage(
             else:
                 rows.append(Text(""))
     else:
-        rows.append(Align.center(Text("No lyrics found", style=f"bold {_C_GOLD}")))
+        rows.append(Align.center(Text("No matching lyrics found", style=f"bold {_C_GOLD}")))
         rows.append(Text(""))
         rows.append(
             Align.center(
@@ -617,20 +620,31 @@ def _render_vocal_hud(
     center_midi: float = 60.0,
     has_target: bool = True,
     loading_target: bool = False,
+    ref_not_found: bool = False,
+    lyrics_offset: float = 0.0,
+    show_offset_notice: bool = False,
+    recording_notice: str = "",
     term_width: int = 100,
     hud_height: int = 11,
 ) -> Panel:
     """Scrolling pitch highway analyzer box (~30–35% height) with cue, note grid, and controls."""
     narrow = term_width < 82
+    lyric_time = max(0.0, snap.song_time - lyrics_offset)
 
     # Top bar inside analyzer box: When-to-sing cue | Quick pitch action | Accuracy + Mic
-    cue_text, is_singing = _build_sing_cue(
-        lyrics,
-        song_time=snap.song_time,
-        vocal_active=snap.vocal_active,
-        has_target=has_target,
-        loading_target=loading_target,
-    )
+    if snap.reference_mode:
+        cue_label = "🎧 Ref Mode (Paused)" if narrow else "🎧 Reference Mode (Scoring Paused)"
+        cue_text = Text(cue_label, style=f"bold {_C_VIOLET}")
+        is_singing = False
+    else:
+        cue_text, is_singing = _build_sing_cue(
+            lyrics,
+            song_time=lyric_time,
+            vocal_active=snap.vocal_active,
+            has_target=has_target,
+            loading_target=loading_target,
+            ref_not_found=ref_not_found,
+        )
 
     pitch = snap.latest_pitch
     voiced = bool(snap.mic_active and pitch is not None and pitch.voiced)
@@ -639,7 +653,18 @@ def _render_vocal_hud(
     target_note = midi_to_note_name(target_midi) if target_midi is not None else "--"
 
     center_status = Text()
-    if not snap.mic_active:
+    if show_offset_notice:
+        center_status.append(f"Lyrics Sync: {lyrics_offset:+.1f}s", style=f"bold {_C_GOLD}")
+    elif recording_notice:
+        notice_style = f"bold {_C_GREEN}" if recording_notice.startswith("Saved:") else f"bold {_C_GOLD}"
+        center_status.append(recording_notice, style=notice_style)
+    elif snap.reference_mode:
+        if has_target:
+            center_status.append("Target ", style=_C_UP3)
+            center_status.append(f"{target_note:<3}", style=f"bold {_C_VIOLET}" if target_midi is not None else _C_UP4)
+            center_status.append(" · ", style=_C_BORDER_DIM)
+        center_status.append("Original Vocals", style=_C_VIOLET)
+    elif not snap.mic_active:
         center_status.append("Mic off", style=_C_UP4)
     else:
         if has_target:
@@ -658,9 +683,21 @@ def _render_vocal_hud(
             center_status.append_text(_build_pitch_action(cents_err, voiced=True, compact=narrow))
 
     right_meta = Text()
-    right_meta.append("Accuracy: ", style=_C_UP3)
-    phrase_str = f"{snap.phrase_accuracy_pct:3.0f}%" if snap.phrase_accuracy_pct is not None else "--"
-    right_meta.append(phrase_str, style=f"bold {_C_GOLD}")
+    if snap.recording_state == "recording":
+        right_meta.append("● REC", style=f"bold {_C_ROSE}")
+        right_meta.append("  ", style="")
+    elif snap.recording_state == "paused":
+        right_meta.append("⏸ REC", style=f"bold {_C_GOLD}")
+        right_meta.append("  ", style="")
+    if narrow and show_offset_notice:
+        right_meta.append(f"Sync:{lyrics_offset:+.1f}s  ", style=f"bold {_C_GOLD}")
+    if snap.reference_mode:
+        right_meta.append("Accuracy: ", style=_C_UP4)
+        right_meta.append("--", style=_C_UP4)
+    else:
+        right_meta.append("Accuracy: ", style=_C_UP3)
+        phrase_str = f"{snap.phrase_accuracy_pct:3.0f}%" if snap.phrase_accuracy_pct is not None else "--"
+        right_meta.append(phrase_str, style=f"bold {_C_GOLD}")
     right_meta.append("  ", style="")
     mic_rms = snap.latest_pitch.rms if snap.latest_pitch is not None else 0.0
     right_meta.append_text(_build_mic_meter(mic_rms, snap.mic_active))
@@ -676,14 +713,12 @@ def _render_vocal_hud(
         top_row.add_row(cue_text, center_status, right_meta)
 
     # Scrolling vertical-note pitch highway grid
-    # hud_height = 2 borders + 1 header + grid_rows + 1 footer
     grid_rows = max(5, hud_height - 4)
-    # Inner width = term_width - 2 borders - 4 padding - 5 axis ("C#4 │")
     grid_cols = max(24, term_width - 11)
     highway_lines = _build_highway_grid(
         song_time=snap.song_time,
         reference=reference if has_target else None,
-        trail=trail,
+        trail=None if snap.reference_mode else trail,
         center_midi=center_midi,
         grid_rows=grid_rows,
         grid_cols=grid_cols,
@@ -693,19 +728,41 @@ def _render_vocal_hud(
     pause_label = "Pause" if snap.playing else "Resume"
     hints = Text()
     hints.append("[Space]", style=f"bold {_C_CYAN}")
-    hints.append(f" {pause_label}   ", style=_C_UP3)
+    hints.append(f" {pause_label}  ", style=_C_UP3)
+    if snap.has_reference_audio:
+        if snap.reference_mode:
+            hints.append("[V]", style=f"bold {_C_VIOLET}")
+            hints.append(" Karaoke  ", style=_C_VIOLET)
+        else:
+            hints.append("[V]", style=f"bold {_C_CYAN}")
+            hints.append(" Vocals  ", style=_C_UP3)
+    if snap.recording_state != "off":
+        hints.append("[R]", style=f"bold {_C_ROSE}")
+        hints.append(" Stop Rec  ", style=_C_ROSE)
+    else:
+        hints.append("[R]", style=f"bold {_C_CYAN}")
+        hints.append(" Record  ", style=_C_UP3)
     hints.append("[←/→]", style=f"bold {_C_CYAN}")
-    hints.append(" Seek ±5s   ", style=_C_UP3)
+    hints.append(" Seek  ", style=_C_UP3)
     hints.append("[Q]", style=f"bold {_C_CYAN}")
     hints.append(" Quit", style=_C_UP3)
-    if has_target:
-        hints.append("    ", style="")
+    if abs(lyrics_offset) >= 0.05 and not show_offset_notice:
+        hints.append(f"   ({lyrics_offset:+.1f}s)", style=_C_UP4)
+    elif has_target:
+        hints.append("   ", style="")
         hints.append("██", style=f"bold {_C_CYAN}")
-        hints.append(" Target  ", style=_C_UP4)
-        hints.append("●", style=f"bold {_C_GREEN}")
-        hints.append(" You", style=_C_UP4)
+        hints.append(" Target", style=_C_UP4)
+        if not snap.reference_mode:
+            hints.append(" ", style="")
+            hints.append("●", style=f"bold {_C_GREEN}")
+            hints.append(" You", style=_C_UP4)
 
-    border = _C_GREEN if (snap.mic_active and is_singing) else _C_BORDER_DIM
+    if snap.reference_mode:
+        border = _C_VIOLET
+    elif snap.mic_active and is_singing:
+        border = _C_GREEN
+    else:
+        border = _C_BORDER_DIM
     return Panel(
         Group(top_row, *highway_lines, Align.center(hints)),
         border_style=border,
@@ -722,6 +779,10 @@ def render_frame(
     speed: float = 1.0,
     has_target: bool | None = None,
     loading_target: bool = False,
+    ref_not_found: bool = False,
+    lyrics_offset: float = 0.0,
+    show_offset_notice: bool = False,
+    recording_notice: str = "",
     reference: ReferencePitch | None = None,
     trail: deque[TrailPoint] | list[TrailPoint] | None = None,
     center_midi: float = 60.0,
@@ -730,12 +791,13 @@ def render_frame(
 ) -> Layout:
     """Build the full-screen responsive karaoke layout:
     - Top Header (4 rows)
-    - Center Lyrics Stage (~55-60% height, styling untouched)
+    - Center Lyrics Stage (~55-60% height, driven directly by audio playback clock + sync offset)
     - Bottom Scrolling Pitch Highway (~30-35% height)
     """
     header_h = 4
     hud_h = max(9, min(14, int(round(term_height * 0.34))))
     stage_h = max(7, term_height - header_h - hud_h)
+    lyric_time = max(0.0, snap.song_time - lyrics_offset)
     target_mode = (
         (reference is not None and bool(reference.times)) or snap.target_midi is not None
         if has_target is None
@@ -752,7 +814,7 @@ def render_frame(
         Layout(
             _render_lyrics_stage(
                 lyrics,
-                song_time=snap.song_time,
+                song_time=lyric_time,
                 duration=snap.duration,
                 term_width=term_width,
                 stage_height=stage_h,
@@ -769,6 +831,10 @@ def render_frame(
                 center_midi=center_midi,
                 has_target=target_mode,
                 loading_target=loading_target,
+                ref_not_found=ref_not_found,
+                lyrics_offset=lyrics_offset,
+                show_offset_notice=show_offset_notice,
+                recording_notice=recording_notice,
                 term_width=term_width,
                 hud_height=hud_h,
             ),
@@ -806,6 +872,12 @@ def print_summary(console: Console, summary: SessionSummary) -> None:
     else:
         lines.append(f"[{_C_UP3}]No vocal pitch samples recorded during this session.[/]")
 
+    if summary.saved_recordings:
+        lines.append("")
+        for idx, rec_path in enumerate(summary.saved_recordings):
+            label = "Recording" if idx == 0 else "         "
+            lines.append(f"[{_C_CYAN}]{label}[/] [{_C_GREEN}]{rec_path}[/]")
+
     console.print()
     console.print(
         Panel(
@@ -825,11 +897,21 @@ def run_karaoke_ui(
     speed: float = 1.0,
     has_target: bool | None = None,
     ref_loading: threading.Event | None = None,
+    ref_not_found: threading.Event | None = None,
+    initial_lyrics_offset: float = 0.0,
+    on_offset_change: Callable[[float], None] | None = None,
     console: Console | None = None,
 ) -> SessionSummary:
     """Run the 16 FPS Rich Live loop until the song ends or the user quits."""
     console = console or Console()
     frame_interval = 1.0 / UI_FPS
+
+    lyrics_offset = round(float(initial_lyrics_offset), 2)
+    engine.set_lyrics_offset(lyrics_offset)
+    offset_notice_until = 0.0
+    last_rec_seq = 0
+    rec_notice_text = ""
+    rec_notice_until = 0.0
 
     ref = engine.reference
     target_mode = (ref is not None and bool(ref.times)) if has_target is None else has_target
@@ -850,6 +932,9 @@ def run_karaoke_ui(
                     speed=speed,
                     has_target=target_mode,
                     loading_target=bool(ref_loading and ref_loading.is_set()),
+                    ref_not_found=bool(ref_not_found and ref_not_found.is_set()),
+                    lyrics_offset=lyrics_offset,
+                    show_offset_notice=False,
                     reference=ref,
                     trail=trail,
                     center_midi=center_midi,
@@ -869,12 +954,30 @@ def run_karaoke_ui(
                         break
                     elif key == " ":
                         engine.toggle_pause()
+                    elif key in ("v", "V"):
+                        if engine.has_reference_audio:
+                            engine.toggle_reference_mode()
+                            trail.clear()
+                    elif key in ("r", "R"):
+                        engine.toggle_recording()
                     elif key in ("LEFT", "a", "A"):
                         engine.seek_relative(-5.0)
                         trail.clear()
                     elif key in ("RIGHT", "d", "D"):
                         engine.seek_relative(5.0)
                         trail.clear()
+                    elif key == "[":
+                        lyrics_offset = round(max(-30.0, lyrics_offset - 0.5), 2)
+                        engine.set_lyrics_offset(lyrics_offset)
+                        offset_notice_until = loop_start + 3.0
+                        if on_offset_change is not None:
+                            on_offset_change(lyrics_offset)
+                    elif key == "]":
+                        lyrics_offset = round(min(30.0, lyrics_offset + 0.5), 2)
+                        engine.set_lyrics_offset(lyrics_offset)
+                        offset_notice_until = loop_start + 3.0
+                        if on_offset_change is not None:
+                            on_offset_change(lyrics_offset)
 
                     snap = engine.snapshot()
 
@@ -888,8 +991,8 @@ def run_karaoke_ui(
                     elif has_target is None:
                         target_mode = False
 
-                    # Append latest voiced pitch point to scrolling trail
-                    if snap.mic_active and snap.latest_pitch is not None and snap.latest_pitch.voiced:
+                    # Append latest voiced pitch point to scrolling trail (paused in Reference Mode)
+                    if not snap.reference_mode and snap.mic_active and snap.latest_pitch is not None and snap.latest_pitch.voiced:
                         lp = snap.latest_pitch
                         if not trail or abs(lp.song_time - trail[-1].song_time) > 0.02:
                             cents_err = (
@@ -910,6 +1013,12 @@ def run_karaoke_ui(
 
                     center_midi = _compute_highway_center(ref, snap.song_time, trail, center_midi)
 
+                    rec_seq, rec_msg = engine.recording_notice()
+                    if rec_seq != last_rec_seq:
+                        last_rec_seq = rec_seq
+                        rec_notice_text = rec_msg
+                        rec_notice_until = loop_start + 4.0
+
                     cur_size = console.size
                     live.update(
                         render_frame(
@@ -919,6 +1028,10 @@ def run_karaoke_ui(
                             speed=speed,
                             has_target=target_mode,
                             loading_target=bool(ref_loading and ref_loading.is_set()),
+                            ref_not_found=bool(ref_not_found and ref_not_found.is_set()),
+                            lyrics_offset=lyrics_offset,
+                            show_offset_notice=(loop_start < offset_notice_until),
+                            recording_notice=(rec_notice_text if loop_start < rec_notice_until else ""),
                             reference=ref,
                             trail=trail,
                             center_midi=center_midi,
@@ -940,6 +1053,10 @@ def run_karaoke_ui(
         pass
     finally:
         engine.stop()
+
+    if engine.recording_armed or engine.recording_notice()[0] > 0:
+        with console.status("[bold cyan]Mixing & saving recording...[/]"):
+            engine.finalize_recordings()
 
     summary = engine.build_summary()
     print_summary(console, summary)

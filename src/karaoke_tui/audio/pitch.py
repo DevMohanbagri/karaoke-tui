@@ -32,9 +32,9 @@ class FastYinDetector:
         window_seconds: float = 0.064,
         fmin: float = 80.0,
         fmax: float = 950.0,
-        yin_threshold: float = 0.16,
-        rms_threshold: float = 0.018,
-        min_confidence: float = 0.78,
+        yin_threshold: float = 0.22,
+        rms_threshold: float = 0.008,
+        min_confidence: float = 0.62,
         smooth_window: int = 3,
     ) -> None:
         self.input_sr = int(sample_rate)

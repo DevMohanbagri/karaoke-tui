@@ -1,9 +1,8 @@
-"""Streamlined CLI for local audio files and built-in YouTube Music search."""
+"""Streamlined CLI for official YouTube Music search and local songs with ONNX vocal removal."""
 
 from __future__ import annotations
 
 import sys
-import threading
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -13,22 +12,16 @@ from rich.console import Console
 from rich.prompt import Prompt
 from rich.table import Table
 
-from karaoke_tui.audio.engine import AudioEngine
-from karaoke_tui.audio.io import get_tempo_stretched_path
-from karaoke_tui.audio.pitch import extract_reference_pitch, load_cached_reference_pitch
-from karaoke_tui.audio.separator import prepare_song_assets
-from karaoke_tui.lyrics import resolve_lyrics
-from karaoke_tui.ui import run_karaoke_ui
 from karaoke_tui.ytmusic import (
     YTMusicTrack,
     download_track,
-    find_matching_official_track,
+    get_track_cache_dir,
     search_ytmusic,
 )
 
 app = typer.Typer(
     name="karaoke",
-    help="Lightweight terminal karaoke with jitter-free audio, Hinglish synced subtitles, and YouTube Music search.",
+    help="Lightweight terminal karaoke with jitter-free audio, instant FFmpeg vocal removal, Hinglish subtitles, and YouTube Music search.",
     add_completion=False,
 )
 console = Console()
@@ -43,11 +36,6 @@ def _parse_device(value: str | None) -> int | str | None:
         return value
 
 
-def _looks_instrumental_only(title: str, path: Path | None = None) -> bool:
-    hay = f"{title} {path.stem if path else ''}".lower()
-    return any(tok in hay for tok in ("karaoke", "instrumental", "minus one", "backing track", "no_vocals", "no vocals"))
-
-
 def _launch_session(
     *,
     song: Path | None = None,
@@ -56,11 +44,11 @@ def _launch_session(
     reference_track: Path | None = None,
     lyrics: Path | None = None,
     query: str | None = None,
+    explicit_query: bool = False,
     title_override: str | None = None,
     artist_override: str | None = None,
+    duration_override: float = 0.0,
     video_id: str | None = None,
-    source_video_id: str | None = None,
-    is_karaoke_track: bool = False,
     speed: float = 1.0,
     guide: float = 0.0,
     separate: bool = True,
@@ -70,19 +58,34 @@ def _launch_session(
     output_device: int | str | None = None,
     input_device: int | str | None = None,
 ) -> None:
-    ref_loading: threading.Event | None = None
-    bg_ref_query: str | None = None
+    # Lazy-import audio/DSP modules so `karaoke --help` and `karaoke search` start instantaneously
+    from karaoke_tui.audio.engine import AudioEngine
+    from karaoke_tui.audio.io import get_tempo_stretched_path
+    from karaoke_tui.audio.pitch import extract_reference_pitch
+    from karaoke_tui.audio.separator import prepare_song_assets
+    from karaoke_tui.lyrics import load_lyrics_offset, resolve_lyrics, save_lyrics_offset
+    from karaoke_tui.ui import run_karaoke_ui
+
     try:
+        # Per-song cache dir: `~/.cache/karaoke/<video_id>/` for YouTube Music tracks
+        yt_track_dir = get_track_cache_dir(video_id, create=True) if video_id else None
+
         with console.status("[bold cyan]Preparing song...[/]") as status:
             assets = prepare_song_assets(
                 source_path=song,
                 instrumental_path=instrumental,
                 vocals_path=vocals,
                 separate=separate,
+                cache_dir_override=yt_track_dir,
+                song_id_override=video_id,
                 on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/]"),
             )
+
             display_title = title_override or assets.title
             display_artist = artist_override or assets.artist
+            effective_duration = assets.duration if assets.duration > 0.0 else float(duration_override or 0.0)
+            song_cache_dir = assets.cache_dir
+            song_cache_key = video_id or assets.song_id
 
             status.update("[bold cyan]Fetching synced Hinglish lyrics...[/]")
             lyrics_data = resolve_lyrics(
@@ -90,65 +93,65 @@ def _launch_session(
                 lyrics_path=lyrics,
                 title=display_title,
                 artist=display_artist,
-                duration=assets.duration,
+                duration=effective_duration,
                 query=query,
+                force_refetch=explicit_query,
                 video_id=video_id,
+                cache_dir=song_cache_dir,
+                cache_key=song_cache_key,
                 fetch_online=fetch_lyrics,
             )
 
-            # Target pitch extraction:
-            # 1) Explicit --reference vocal/full track (e.g., alongside a local --instrumental file)
-            # 2) Isolated vocal stem (separated or --vocals) -> highest accuracy target contour
-            # 3) Already-cached `<song_id>_ref_pitch.json` (instant load for previously analyzed karaoke tracks)
-            # 4) YouTube Music karaoke/instrumental track -> fetch matching official vocal track in background
-            # 5) Local instrumental without --vocals/--reference -> Tuner / Free-Sing Mode
-            # 6) Full song without separation -> lightweight vocal-band extraction
+            # Extract target pitch contour (~1s, cached in `<id>_ref_pitch.json`)
             if reference_track is not None:
                 ref_p = Path(reference_track).expanduser().resolve()
                 if not ref_p.exists():
                     raise FileNotFoundError(f"Reference vocal/song file not found: {ref_p}")
                 reference = extract_reference_pitch(
                     ref_p,
-                    cache_dir=assets.cache_dir,
-                    song_id=assets.song_id,
+                    cache_dir=song_cache_dir,
+                    song_id=song_cache_key,
                     is_full_mix=True,
                     on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/]"),
                 )
             elif assets.vocals_path is not None:
                 reference = extract_reference_pitch(
                     assets.vocals_path,
-                    cache_dir=assets.cache_dir,
-                    song_id=assets.song_id,
+                    cache_dir=song_cache_dir,
+                    song_id=song_cache_key,
                     is_full_mix=False,
                     on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/]"),
                 )
+            elif instrumental is not None:
+                reference = None
             else:
-                cached_ref = load_cached_reference_pitch(
-                    assets.cache_dir, song_id=assets.song_id, is_full_mix=True
+                reference = extract_reference_pitch(
+                    assets.source_path,
+                    cache_dir=song_cache_dir,
+                    song_id=song_cache_key,
+                    is_full_mix=True,
+                    on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/]"),
                 )
-                if cached_ref is not None:
-                    reference = cached_ref
-                elif is_karaoke_track and _looks_instrumental_only(display_title, assets.source_path):
-                    reference = None
-                    bg_ref_query = query or display_title
-                elif instrumental is not None:
-                    reference = None
-                else:
-                    reference = extract_reference_pitch(
-                        assets.source_path,
-                        cache_dir=assets.cache_dir,
-                        song_id=assets.song_id,
-                        is_full_mix=True,
-                        on_progress=lambda msg: status.update(f"[bold cyan]{msg}[/]"),
-                    )
 
             backing_play = assets.backing_path
             vocals_play = assets.vocals_path
+            original_play: Path | None = None
+            if assets.source_path.resolve() != assets.backing_path.resolve():
+                original_play = assets.source_path
+            elif reference_track is not None:
+                ref_p = Path(reference_track).expanduser().resolve()
+                if ref_p.exists() and ref_p != assets.backing_path.resolve():
+                    original_play = ref_p
+
             if abs(speed - 1.0) >= 0.01:
                 status.update(f"[bold cyan]Preparing {speed:.2f}x playback track...[/]")
                 backing_play = get_tempo_stretched_path(
-                    assets.backing_path, speed, assets.cache_dir, "no_vocals"
+                    assets.backing_path, speed, assets.cache_dir, "instrumental"
                 )
+                if original_play is not None:
+                    original_play = get_tempo_stretched_path(
+                        original_play, speed, assets.cache_dir, "original"
+                    )
                 if vocals_play is not None and guide > 0.001:
                     vocals_play = get_tempo_stretched_path(
                         vocals_play, speed, assets.cache_dir, "vocals"
@@ -157,10 +160,13 @@ def _launch_session(
                     reference = reference.scaled(speed)
                 lyrics_data = lyrics_data.scaled(speed)
 
+            initial_offset = load_lyrics_offset(song_cache_dir, song_cache_key)
+
             status.update("[bold cyan]Loading audio buffer at native output sample rate...[/]")
             engine = AudioEngine.from_files(
                 backing_path=backing_play,
                 vocals_path=vocals_play,
+                original_path=original_play,
                 guide_gain=guide,
                 reference=reference,
                 lyrics=lyrics_data,
@@ -174,95 +180,48 @@ def _launch_session(
         console.print(f"[bold red]Error:[/] {exc}")
         raise typer.Exit(code=1) from exc
 
-    # For YouTube Music karaoke/instrumental tracks without a cached pitch contour yet,
-    # fetch the matching official vocal track in a lightweight daemon thread and hot-attach it.
-    if bg_ref_query is not None and engine.reference is None:
-        ref_loading = threading.Event()
-        ref_loading.set()
-        cancel_bg = threading.Event()
-
-        def _bg_fetch_official_pitch() -> None:
-            try:
-                official = find_matching_official_track(
-                    bg_ref_query,
-                    target_duration=assets.duration,
-                    exclude_video_id=source_video_id or "",
-                )
-                if official is None or cancel_bg.is_set():
-                    return
-                official_audio = download_track(official)
-                if cancel_bg.is_set():
-                    return
-                extracted = extract_reference_pitch(
-                    official_audio,
-                    cache_dir=assets.cache_dir,
-                    song_id=assets.song_id,
-                    is_full_mix=True,
-                )
-                if extracted is not None and not cancel_bg.is_set():
-                    if abs(speed - 1.0) >= 0.01:
-                        extracted = extracted.scaled(speed)
-                    engine.reference = extracted
-            except Exception:
-                pass
-            finally:
-                ref_loading.clear()
-
-        threading.Thread(target=_bg_fetch_official_pitch, name="karaoke-ref-pitch", daemon=True).start()
-    else:
-        cancel_bg = None
-
-    try:
-        run_karaoke_ui(
-            engine=engine,
-            lyrics=lyrics_data,
-            song_title=display_title,
-            speed=speed,
-            has_target=None if bg_ref_query is not None else (reference is not None),
-            ref_loading=ref_loading,
-            console=console,
-        )
-    finally:
-        if cancel_bg is not None:
-            cancel_bg.set()
+    run_karaoke_ui(
+        engine=engine,
+        lyrics=lyrics_data,
+        song_title=display_title,
+        speed=speed,
+        has_target=(reference is not None),
+        initial_lyrics_offset=initial_offset,
+        on_offset_change=lambda off: save_lyrics_offset(song_cache_dir, song_cache_key, off),
+        console=console,
+    )
 
 
 def _interactive_ytmusic_picker(
     initial_query: str,
-    karaoke_mode: bool = False,
     limit: int = 8,
-) -> tuple[YTMusicTrack, str] | None:
-    """Search YouTube Music, show a clean numbered table, and allow toggling karaoke mode."""
+) -> YTMusicTrack | None:
+    """Search YouTube Music for official songs and show a clean numbered picker."""
     query = initial_query.strip()
     while True:
-        mode_label = "Karaoke Instrumental" if karaoke_mode else "Official Track"
         tracks: list[YTMusicTrack] = []
         try:
-            with console.status(f"[bold cyan]Searching YouTube Music ({mode_label}) for '{query}'...[/]"):
-                tracks = search_ytmusic(query, karaoke_mode=karaoke_mode, limit=limit)
+            with console.status(f"[bold cyan]Searching YouTube Music for '{query}'...[/]"):
+                tracks = search_ytmusic(query, limit=limit)
         except Exception as exc:
             console.print(f"[bold red]Search error:[/] {exc}")
 
         if not tracks:
-            console.print(f"[yellow]No playable YouTube Music results found for '{query}' ({mode_label}).[/]")
+            console.print(f"[yellow]No official songs found on YouTube Music for '{query}'.[/]")
             try:
                 choice = Prompt.ask(
-                    "Enter a new search query ([bold]k[/] toggle mode, [bold]q[/] quit)",
+                    "Enter a new search query (or [bold]q[/] to quit)",
                     default="q",
                 ).strip()
             except (KeyboardInterrupt, EOFError):
                 return None
-            low = choice.lower()
-            if low == "q" or not choice:
+            if choice.lower() == "q" or not choice:
                 return None
-            if low == "k":
-                karaoke_mode = not karaoke_mode
-                continue
             query = choice
             continue
 
         table = Table(
-            title=f"YouTube Music · {mode_label}",
+            title="YouTube Music · Official Songs",
             box=ROUNDED,
             border_style="#38bdf8",
             header_style="bold #38bdf8",
@@ -277,14 +236,11 @@ def _interactive_ytmusic_picker(
 
         console.print()
         console.print(table)
-        toggle_target = "official tracks" if karaoke_mode else "karaoke instrumentals"
         console.print(
             f"[dim]Pick [bold #fbbf24]1-{len(tracks)}[/] to play  ·  "
-            f"[bold #38bdf8]k[/] switch to {toggle_target}  ·  "
             f"[bold #38bdf8]s[/] new search  ·  [bold #38bdf8]q[/] quit[/]"
         )
 
-        # Prompt loop for the current table without re-fetching unless user switches mode/query
         while True:
             try:
                 ans = Prompt.ask("Selection", default="1").strip()
@@ -293,9 +249,6 @@ def _interactive_ytmusic_picker(
             low = ans.lower()
             if low == "q":
                 return None
-            if low == "k":
-                karaoke_mode = not karaoke_mode
-                break
             if low == "s":
                 try:
                     new_q = Prompt.ask("Search YouTube Music").strip()
@@ -311,18 +264,17 @@ def _interactive_ytmusic_picker(
                     if not selected.video_id:
                         console.print("[yellow]Selected track has no playable video ID. Please choose another.[/]")
                         continue
-                    return selected, query
+                    return selected
 
-            console.print(f"[yellow]Please enter 1-{len(tracks)}, k, s, or q.[/]")
+            console.print(f"[yellow]Please enter 1-{len(tracks)}, s, or q.[/]")
 
 
 def _run_search_and_play(
     query: str,
     *,
-    karaoke: bool = False,
     speed: float = 1.0,
     guide: float = 0.0,
-    separate: bool | None = None,
+    separate: bool = True,
     mic: bool = True,
     fetch_lyrics: bool = True,
     blocksize: int = 4096,
@@ -330,16 +282,10 @@ def _run_search_and_play(
     input_device: str | None = None,
 ) -> None:
     cur_query = query
-    cur_karaoke = karaoke
-
     while True:
-        picked = _interactive_ytmusic_picker(cur_query, karaoke_mode=cur_karaoke)
-        if picked is None:
+        track = _interactive_ytmusic_picker(cur_query)
+        if track is None:
             return
-
-        track, base_query = picked
-        cur_query = base_query
-        cur_karaoke = track.is_karaoke
 
         try:
             with console.status(f"[bold cyan]Fetching audio for {track.title}...[/]") as status:
@@ -350,26 +296,19 @@ def _run_search_and_play(
             break
         except Exception as exc:
             console.print(f"[bold red]Could not play '{track.title}':[/] {exc}")
-            console.print("[dim]Try another track from the list or switch mode with [bold]k[/].[/]")
+            console.print("[dim]Try another track from the list or press [bold]s[/] for a new search.[/]")
             continue
-
-    # Play YouTube downloads immediately by default (with fast vocal-band target pitch for official tracks).
-    # Pass --separate explicitly if you want full offline vocal stem separation on official tracks.
-    use_separate = False if separate is None else separate
-    lyrics_query = base_query if track.is_karaoke else None
-    lyrics_vid = None if track.is_karaoke else track.video_id
 
     _launch_session(
         song=audio_path,
-        query=lyrics_query,
+        explicit_query=False,
         title_override=track.title,
         artist_override=track.artist,
-        video_id=lyrics_vid,
-        source_video_id=track.video_id,
-        is_karaoke_track=track.is_karaoke,
+        duration_override=float(track.duration_seconds),
+        video_id=track.video_id,
         speed=speed,
         guide=guide,
-        separate=use_separate,
+        separate=separate,
         mic=mic,
         fetch_lyrics=fetch_lyrics,
         blocksize=blocksize,
@@ -394,7 +333,7 @@ def play_cmd(
     ] = None,
     reference: Annotated[
         Optional[Path],
-        typer.Option("--reference", "-r", help="Optional reference vocal or full-song audio to extract target pitch from alongside --instrumental."),
+        typer.Option("--reference", "-r", help="Optional reference vocal or full-song audio for target pitch alongside --instrumental."),
     ] = None,
     lyrics: Annotated[
         Optional[Path],
@@ -410,11 +349,11 @@ def play_cmd(
     ] = 1.0,
     guide: Annotated[
         float,
-        typer.Option("--guide", min=0.0, max=1.0, help="Optional guide vocal mix level (0.0 = pure backing)."),
+        typer.Option("--guide", min=0.0, max=1.0, help="Optional guide vocal mix level (0.0 = pure instrumental)."),
     ] = 0.0,
     separate: Annotated[
         bool,
-        typer.Option("--separate/--no-separate", help="Use cached/auto vocal separation when available."),
+        typer.Option("--separate/--no-separate", help="Remove centered vocals via fast FFmpeg filter (cached)."),
     ] = True,
     mic: Annotated[
         bool,
@@ -437,7 +376,7 @@ def play_cmd(
         typer.Option("--input-device", help="Input microphone device index or name."),
     ] = None,
 ) -> None:
-    """Play a local song file, or start an interactive YouTube Music search if no file is given."""
+    """Play a local song file (with ONNX vocal removal), or search YouTube Music if omitted."""
     if song is None and instrumental is None:
         try:
             raw = Prompt.ask("[bold #38bdf8]Search YouTube Music[/] (or enter local audio file path)").strip()
@@ -449,19 +388,11 @@ def play_cmd(
         if maybe_path.exists() and maybe_path.is_file():
             song = maybe_path
         else:
-            try:
-                want_karaoke = Prompt.ask(
-                    "Mode: [bold #38bdf8]k[/] karaoke instrumental (instant) or [bold #38bdf8]o[/] official track",
-                    choices=["k", "o"],
-                    default="k",
-                )
-            except (KeyboardInterrupt, EOFError):
-                return
             _run_search_and_play(
                 raw,
-                karaoke=(want_karaoke == "k"),
                 speed=speed,
                 guide=guide,
+                separate=separate,
                 mic=mic,
                 fetch_lyrics=fetch_lyrics,
                 blocksize=blocksize,
@@ -477,6 +408,7 @@ def play_cmd(
         reference_track=reference,
         lyrics=lyrics,
         query=query,
+        explicit_query=bool(query),
         speed=speed,
         guide=guide,
         separate=separate,
@@ -492,24 +424,20 @@ def play_cmd(
 def search_cmd(
     query: Annotated[
         Optional[str],
-        typer.Argument(help='Song query to search on YouTube Music (e.g. "tum hi ho").'),
+        typer.Argument(help='Official song query on YouTube Music (e.g. "tum hi ho").'),
     ] = None,
-    karaoke: Annotated[
-        bool,
-        typer.Option("--karaoke", "-k", help='Append "karaoke instrumental" to play immediately without stem separation.'),
-    ] = False,
     speed: Annotated[
         float,
         typer.Option("--speed", "-s", min=0.75, max=1.0, help="Pitch-preserving playback speed (0.75 to 1.0)."),
     ] = 1.0,
     guide: Annotated[
         float,
-        typer.Option("--guide", min=0.0, max=1.0, help="Optional guide vocal mix level (0.0 = pure backing)."),
+        typer.Option("--guide", min=0.0, max=1.0, help="Optional guide vocal mix level (0.0 = pure instrumental)."),
     ] = 0.0,
     separate: Annotated[
-        Optional[bool],
-        typer.Option("--separate/--no-separate", help="Override vocal separation (off by default for --karaoke)."),
-    ] = None,
+        bool,
+        typer.Option("--separate/--no-separate", help="Remove centered vocals via fast FFmpeg filter (cached)."),
+    ] = True,
     mic: Annotated[
         bool,
         typer.Option("--mic/--no-mic", help="Enable read-only microphone pitch indicator."),
@@ -531,7 +459,7 @@ def search_cmd(
         typer.Option("--input-device", help="Input microphone device index or name."),
     ] = None,
 ) -> None:
-    """Search YouTube Music (no API key needed), cache audio locally, and sing with synced lyrics."""
+    """Search official songs on YouTube Music, remove vocals via FFmpeg (~1s, cached), and sing."""
     q = (query or "").strip()
     if not q:
         try:
@@ -543,7 +471,6 @@ def search_cmd(
 
     _run_search_and_play(
         q,
-        karaoke=karaoke,
         speed=speed,
         guide=guide,
         separate=separate,
@@ -560,7 +487,7 @@ def main() -> None:
     #   karaoke                      -> interactive YouTube Music search / local file prompt
     #   karaoke song.mp3 [opts]      -> play local file directly
     #   karaoke sing song.mp3 [opts] -> legacy alias -> play local file
-    #   karaoke search "tum hi ho"   -> YouTube Music search mode
+    #   karaoke search "tum hi ho"   -> official YouTube Music search mode
     args = sys.argv[1:]
     if not args:
         sys.argv.insert(1, "play")

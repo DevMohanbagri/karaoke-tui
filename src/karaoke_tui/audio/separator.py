@@ -1,128 +1,83 @@
-"""Lightweight cached stem resolver with optional audio-separator vocal isolation."""
+"""Instant lightweight FFmpeg center-channel vocal removal with per-song stem caching."""
 
 from __future__ import annotations
 
-import importlib.util
-import shutil
 import subprocess
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 from karaoke_tui.audio.io import (
     compute_file_hash,
     ensure_ffmpeg,
-    get_models_cache_dir,
     get_songs_cache_dir,
     probe_audio_metadata,
 )
 from karaoke_tui.models import SongAssets
 
 ProgressCallback = Callable[[str], None]
-DEFAULT_CPU_ONNX_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
-_SNDFILE_NATIVE_EXTS = frozenset({".wav", ".flac", ".ogg", ".mp3"})
+
+# Bass-preserving Mid/Side center-channel vocal cancellation (~1s for a full song):
+# - Keeps low-end bass & kick drum intact below 180 Hz
+# - Cancels centered lead vocals (L+R mid channel) above 180 Hz while preserving stereo instruments
+_VOCAL_CANCEL_FILTER = (
+    "[0:a]asplit=2[low][hi];"
+    "[low]lowpass=f=180:poles=2[bass];"
+    "[hi]highpass=f=180:poles=2,stereotools=mlev=0.04:slev=1.35:softclip=true[novox];"
+    "[bass][novox]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]"
+)
 
 
-def _is_torch_cuda_usable() -> bool:
-    """Return True only when PyTorch CUDA can execute kernels on the active GPU."""
-    try:
-        import torch
-    except Exception:
-        return False
-    if not torch.cuda.is_available():
-        return False
-    try:
-        probe = torch.zeros(1, device="cuda")
-        _ = (probe + 1).item()
-        return True
-    except Exception:
-        return False
-
-
-def _has_audio_separator() -> bool:
-    return importlib.util.find_spec("audio_separator") is not None
-
-
-def _separate_vocals(
+def _remove_vocals_ffmpeg(
     input_path: Path,
     cache_dir: Path,
     on_progress: ProgressCallback | None = None,
-) -> tuple[Path, Path]:
-    vocals_out = cache_dir / "vocals.wav"
-    inst_out = cache_dir / "no_vocals.wav"
+) -> Path:
+    """Create a cached bass-preserving vocal-canceled `instrumental.wav` in ~1 second via FFmpeg."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    inst_out = cache_dir / "instrumental.wav"
+    if inst_out.exists() and inst_out.stat().st_size > 0:
+        return inst_out
 
-    from audio_separator.separator import Separator
+    if on_progress:
+        on_progress("Removing vocals (cached after first run)...")
 
-    model_dir = get_models_cache_dir()
-    cuda_usable = _is_torch_cuda_usable()
-    with tempfile.TemporaryDirectory(prefix="karaoke_sep_") as tmp:
-        tmp_dir = Path(tmp)
-        sep_input = input_path
-        # librosa 1.0+ removed audioread fallback, so soundfile fails on .m4a/.webm/.opus;
-        # transcode unsupported containers to a temp WAV via ffmpeg before separating.
-        if input_path.suffix.lower() not in _SNDFILE_NATIVE_EXTS:
-            if on_progress:
-                on_progress("Decoding audio to WAV for vocal separation...")
-            ffmpeg = ensure_ffmpeg()
-            decoded_wav = tmp_dir / "input_decoded.wav"
-            proc = subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(input_path),
-                    "-acodec",
-                    "pcm_s16le",
-                    str(decoded_wav),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if proc.returncode != 0 or not decoded_wav.exists():
-                raise RuntimeError(f"ffmpeg failed preparing {input_path.name}: {proc.stderr.strip()}")
-            sep_input = decoded_wav
+    ffmpeg = ensure_ffmpeg()
+    tmp_inst = cache_dir / ".instrumental.tmp.wav"
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-filter_complex",
+        _VOCAL_CANCEL_FILTER,
+        "-map",
+        "[out]",
+        "-ac",
+        "2",
+        "-acodec",
+        "pcm_s16le",
+        str(tmp_inst),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0 or not tmp_inst.exists():
+        tmp_inst.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg vocal removal failed for {input_path.name}: {proc.stderr.strip()}")
 
-        if on_progress:
-            mode = "CUDA" if cuda_usable else "CPU ONNX"
-            on_progress(f"Separating vocals ({mode}, cached after first run)...")
+    tmp_inst.replace(inst_out)
+    return inst_out
 
-        sep = Separator(
-            model_file_dir=str(model_dir),
-            output_dir=str(tmp_dir),
-            output_format="WAV",
-        )
-        if not cuda_usable:
-            sep.torch_device = sep.torch_device_cpu
-            sep.onnx_execution_provider = ["CPUExecutionProvider"]
-            sep.load_model(model_filename=DEFAULT_CPU_ONNX_MODEL)
-        else:
-            sep.load_model()
 
-        output_files = [
-            Path(tmp_dir / f) if not Path(f).is_absolute() else Path(f)
-            for f in sep.separate(str(sep_input))
-        ]
-
-        vocals_src: Path | None = None
-        inst_src: Path | None = None
-        for f in output_files:
-            lower = f.name.lower()
-            if "vocal" in lower and "instrumental" not in lower and "no_vocal" not in lower:
-                vocals_src = f
-            elif "instrumental" in lower or "no_vocal" in lower or "karaoke" in lower:
-                inst_src = f
-
-        if vocals_src is None or inst_src is None:
-            raise RuntimeError(
-                f"Could not locate vocal/instrumental stems in separator output: {[f.name for f in output_files]}"
-            )
-
-        shutil.copy2(vocals_src, vocals_out)
-        shutil.copy2(inst_src, inst_out)
-        return vocals_out, inst_out
+def _find_cached_stems(cache_dir: Path) -> tuple[Path | None, Path] | None:
+    """Return `(optional_vocals_path, instrumental_path)` if a cached instrumental exists."""
+    vox = cache_dir / "vocals.wav"
+    vox_path = vox if (vox.exists() and vox.stat().st_size > 0) else None
+    for inst_name in ("instrumental.wav", "no_vocals.wav"):
+        inst = cache_dir / inst_name
+        if inst.exists() and inst.stat().st_size > 0:
+            return vox_path, inst
+    return None
 
 
 def prepare_song_assets(
@@ -131,9 +86,11 @@ def prepare_song_assets(
     vocals_path: Path | None = None,
     separate: bool = True,
     cache_root: Path | None = None,
+    cache_dir_override: Path | None = None,
+    song_id_override: str | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> SongAssets:
-    """Resolve backing track (+ optional vocal stem) and cache directory for a song."""
+    """Resolve or generate a fast cached `instrumental.wav` backing track for a song."""
     cache_base = cache_root or get_songs_cache_dir()
     cache_base.mkdir(parents=True, exist_ok=True)
 
@@ -149,8 +106,8 @@ def prepare_song_assets(
             if not vox_p.exists():
                 raise FileNotFoundError(f"Vocal stem not found: {vox_p}")
 
-        song_id = compute_file_hash(inst_p, extra_salt=vox_p.name if vox_p else "")
-        song_cache = cache_base / song_id
+        song_id = song_id_override or compute_file_hash(inst_p, extra_salt=vox_p.name if vox_p else "")
+        song_cache = cache_dir_override or (cache_base / song_id)
         song_cache.mkdir(parents=True, exist_ok=True)
 
         meta = probe_audio_metadata(inst_p)
@@ -171,7 +128,7 @@ def prepare_song_assets(
             duration=float(meta.get("duration", 0.0)),
         )
 
-    # Case 2: Single audio file
+    # Case 2: Full song audio file (YouTube Music official track or local file)
     if source_path is None:
         raise ValueError("Provide a song file (e.g. `karaoke song.mp3`) or `--instrumental`.")
 
@@ -179,8 +136,8 @@ def prepare_song_assets(
     if not src.exists():
         raise FileNotFoundError(f"Audio file not found: {src}")
 
-    song_id = compute_file_hash(src)
-    song_cache = cache_base / song_id
+    song_id = song_id_override or compute_file_hash(src)
+    song_cache = cache_dir_override or (cache_base / song_id)
     song_cache.mkdir(parents=True, exist_ok=True)
 
     meta = probe_audio_metadata(src)
@@ -188,22 +145,18 @@ def prepare_song_assets(
     artist = meta.get("artist", "")
     duration = float(meta.get("duration", 0.0))
 
-    vocals_cached = song_cache / "vocals.wav"
-    inst_cached = song_cache / "no_vocals.wav"
-
     backing_path = src
     resolved_vocals: Path | None = None
 
-    if vocals_cached.exists() and inst_cached.exists():
+    cached = _find_cached_stems(song_cache)
+    if cached is not None:
         if on_progress:
-            on_progress("Using cached instrumental & vocal stems...")
-        backing_path = inst_cached
-        resolved_vocals = vocals_cached
-    elif separate and _has_audio_separator():
-        resolved_vocals, backing_path = _separate_vocals(src, song_cache, on_progress=on_progress)
-    else:
-        if on_progress:
-            on_progress("Playing audio directly (no vocal separation)...")
+            on_progress("Using cached instrumental track...")
+        resolved_vocals, backing_path = cached
+    elif separate:
+        backing_path = _remove_vocals_ffmpeg(src, song_cache, on_progress=on_progress)
+    elif on_progress:
+        on_progress("Playing audio directly (no vocal removal)...")
 
     return SongAssets(
         song_id=song_id,

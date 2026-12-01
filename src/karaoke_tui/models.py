@@ -51,6 +51,28 @@ def pitch_diff_cents(sung_midi: float, target_midi: float, octave_agnostic: bool
     return diff_semi * 100.0
 
 
+def relative_cents_distance_hz(sung_hz: float, target_hz: float) -> float:
+    """Return octave-folded absolute cents distance between two frequencies in Hz."""
+    if sung_hz <= 0.0 or target_hz <= 0.0:
+        return 600.0
+    raw_cents = 1200.0 * math.log2(sung_hz / target_hz)
+    return abs(((raw_cents + 600.0) % 1200.0) - 600.0)
+
+
+def gaussian_pitch_score(diff_cents: float) -> float:
+    """Smooth relative pitch accuracy score in [0.0, 100.0] using Gaussian decay.
+
+    - <= 25 cents: 100.0 (in-tune deadzone)
+    - > 25 cents:  100.0 * exp(-((diff_cents - 25.0) / 105.0) ** 2)
+    - < 5.0:       clamped to 0.0
+    """
+    d = abs(float(diff_cents))
+    if d <= 25.0:
+        return 100.0
+    score = 100.0 * math.exp(-((d - 25.0) / 105.0) ** 2)
+    return 0.0 if score < 5.0 else score
+
+
 @dataclass(slots=True)
 class LyricLine:
     time: float
@@ -133,6 +155,32 @@ class ReferencePitch:
             return vals[mid]
         return 0.5 * (vals[mid - 1] + vals[mid])
 
+    def closest_cents_error(
+        self,
+        sung_midi: float,
+        song_time: float,
+        *,
+        sung_hz: float = 0.0,
+        lookback_s: float = 0.35,
+        lookahead_s: float = 0.20,
+        octave_agnostic: bool = True,
+    ) -> tuple[float, float] | None:
+        """Return `(signed_cents, abs_folded_hz_cents)` against the nearest voiced target note."""
+        if not self.times:
+            return None
+        lo = bisect.bisect_left(self.times, song_time - lookback_s)
+        hi = bisect.bisect_right(self.times, song_time + lookahead_s)
+        best: tuple[float, float] | None = None
+        eff_sung_hz = sung_hz if sung_hz > 0.0 else midi_to_hz(sung_midi)
+        for i in range(lo, hi):
+            if self.voiced[i] and self.midi[i] > 0.0:
+                target_hz = midi_to_hz(self.midi[i])
+                abs_c = relative_cents_distance_hz(eff_sung_hz, target_hz)
+                signed_c = pitch_diff_cents(sung_midi, self.midi[i], octave_agnostic=octave_agnostic)
+                if best is None or abs_c < best[1]:
+                    best = (signed_c, abs_c)
+        return best
+
     def scaled(self, speed: float) -> ReferencePitch:
         if abs(speed - 1.0) < 1e-4:
             return self
@@ -186,3 +234,4 @@ class SessionSummary:
     avg_cents_offset: float
     grade: str
     has_reference: bool
+    saved_recordings: list[Path] = field(default_factory=list)

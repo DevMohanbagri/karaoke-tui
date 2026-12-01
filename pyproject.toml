@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "karaoke-tui"
 version = "0.2.0"
-description = "Ultra-lightweight terminal karaoke player with jitter-free audio, LRCLIB synced subtitles, and live pitch indicator."
+description = "Lightweight terminal karaoke studio with YouTube Music search, instant FFmpeg vocal removal, synced Hinglish lyrics, scrolling pitch highway, hybrid accuracy scoring, Reference Mode, and recording."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -19,12 +19,11 @@ dependencies = [
     "yt-dlp>=2024.10",
 ]
 
+[project.urls]
+Homepage = "https://github.com/DevMohanbagri/karaoke-tui"
+Repository = "https://github.com/DevMohanbagri/karaoke-tui"
+
 [project.optional-dependencies]
-separate = [
-    "audio-separator>=0.20",
-    "audioread>=3.0",
-    "onnxruntime>=1.19",
-]
 dev = [
     "pytest>=8.3",
 ]

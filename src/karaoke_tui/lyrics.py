@@ -1,10 +1,10 @@
-"""Synced .lrc parser, Hinglish conversion, and multi-source lyrics provider chain.
+"""Synced .lrc parser, strict title/artist/duration matching, Hinglish conversion, and sync offset cache.
 
-Provider order (Metrolist-style):
-  1. Local `.lrc` file / cache next to audio
+Provider order:
+  1. Strict local `.lrc` cache (keyed by exact `video_id` or file hash, plus manual sibling `.lrc`)
   2. LRCLIB (`https://lrclib.net/api/search`)
   3. SimpMusic Lyrics API (`https://lyrics.simpmusic.org/api`)
-  4. YouTube Music native lyrics (`ytmusicapi.get_lyrics`)
+  4. YouTube Music native lyrics (`ytmusicapi.get_lyrics`, only when exact `video_id` is known)
 """
 
 from __future__ import annotations
@@ -21,6 +21,13 @@ from karaoke_tui.hinglish import (
     has_devanagari,
     transliterate_lrc_text,
 )
+from karaoke_tui.matching import (
+    MAX_DURATION_DIFF_SECONDS,
+    clean_query_text,
+    extract_clean_title_artist,
+    score_track_candidate,
+    script_preference_tier,
+)
 from karaoke_tui.models import LyricLine, LyricsData
 from karaoke_tui.ytmusic import fetch_ytmusic_lyrics
 
@@ -29,13 +36,46 @@ SIMPMUSIC_API_BASE = "https://lyrics.simpmusic.org/api"
 
 _TIME_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _OFFSET_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
-_NOISE_PATTERNS = (
-    re.compile(r"\b(?:pagalnew|pagalworld|djpunjab|mr-jatt|songs\.pk|mp3skull)\b", re.IGNORECASE),
-    re.compile(r"\b(?:karaoke|instrumental|backing\s+track|minus\s+one|without\s+vocals?)\b", re.IGNORECASE),
-    re.compile(r"\[[^\]]*(?:kbps|official|video|audio|lyrics|hd|4k|hq|karaoke|instrumental)[^\]]*\]", re.IGNORECASE),
-    re.compile(r"\([^)]*(?:official|video|audio|lyrics|hd|4k|hq|kbps|karaoke|instrumental|feat\.?[^)]*)?\)", re.IGNORECASE),
-    re.compile(r"https?://\S+|\bwww\.\S+|\.\w{2,4}$", re.IGNORECASE),
-)
+_SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _sanitize_cache_key(key: str | None) -> str:
+    if not key:
+        return ""
+    return _SAFE_KEY_RE.sub("", key.strip())[:48]
+
+
+def load_lyrics_offset(cache_dir: Path | None, cache_key: str | None) -> float:
+    """Load saved per-song lyrics sync offset in seconds (0.0 if none saved)."""
+    safe_key = _sanitize_cache_key(cache_key)
+    if cache_dir is None or not safe_key:
+        return 0.0
+    sync_path = cache_dir / f"{safe_key}_sync.json"
+    if not sync_path.exists():
+        return 0.0
+    try:
+        data = json.loads(sync_path.read_text(encoding="utf-8"))
+        val = float(data.get("lyrics_offset_s", 0.0))
+        return max(-30.0, min(30.0, round(val, 2)))
+    except Exception:
+        return 0.0
+
+
+def save_lyrics_offset(cache_dir: Path | None, cache_key: str | None, offset_s: float) -> Path | None:
+    """Persist per-song lyrics sync offset in seconds under `cache_dir/<cache_key>_sync.json`."""
+    safe_key = _sanitize_cache_key(cache_key)
+    if cache_dir is None or not safe_key:
+        return None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        sync_path = (cache_dir / f"{safe_key}_sync.json").resolve()
+        if sync_path.parent != cache_dir.resolve():
+            return None
+        clamped = max(-30.0, min(30.0, round(float(offset_s), 2)))
+        sync_path.write_text(json.dumps({"lyrics_offset_s": clamped}), encoding="utf-8")
+        return sync_path
+    except OSError:
+        return None
 
 
 def parse_lrc_text(content: str) -> list[LyricLine]:
@@ -92,7 +132,7 @@ def load_lrc_file(path: Path | None) -> list[LyricLine]:
 
 
 def find_local_lrc(audio_path: Path) -> Path | None:
-    """Find an existing .lrc file alongside the audio file."""
+    """Find an existing manual `.lrc` file alongside a local audio file."""
     direct = audio_path.with_suffix(".lrc")
     if direct.exists():
         return direct
@@ -109,44 +149,49 @@ def find_local_lrc(audio_path: Path) -> Path | None:
 
 
 def clean_search_text(text: str) -> str:
-    """Clean filenames or noisy tags into a clean lyrics search query."""
-    cleaned = text.replace("_", " ").strip()
-    for pattern in _NOISE_PATTERNS:
-        cleaned = pattern.sub(" ", cleaned)
-    cleaned = re.sub(r"[\s\-|]+$", "", cleaned)
-    cleaned = re.sub(r"^[\s\-|]+", "", cleaned)
-    cleaned = re.sub(r"\s*-\s*", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    """Clean filenames or noisy YouTube/MP3 tags into a normalized lyrics search query."""
+    return clean_query_text(text)
 
 
 def _build_candidate_queries(
     audio_path: Path,
     title: str = "",
     artist: str = "",
-    explicit_query: str | None = None,
-) -> list[str]:
+    hint_query: str | None = None,
+) -> tuple[list[str], str, str]:
+    """Return `(queries, expected_title, expected_artist)` with karaoke/channel noise stripped."""
+    clean_title, clean_artist = extract_clean_title_artist(title, artist)
+    clean_hint = clean_query_text(hint_query or "")
+    clean_stem = clean_query_text(audio_path.stem)
+
+    expected_title = clean_hint or clean_title or (
+        clean_stem
+        if clean_stem
+        and clean_stem.lower() not in {"song", "track", "audio", "music", "output"}
+        and not re.fullmatch(r"[A-Za-z0-9_-]{11}", audio_path.stem)
+        else ""
+    )
+
     candidates: list[str] = []
-    if explicit_query and explicit_query.strip():
-        candidates.append(explicit_query.strip())
-
-    clean_title = clean_search_text(title) if title else ""
-    primary_artist = clean_search_text(artist.split(",")[0]) if artist else ""
-    clean_stem = clean_search_text(audio_path.stem)
-
-    if clean_title and primary_artist:
-        candidates.append(f"{clean_title} {primary_artist}")
+    if clean_hint and clean_artist and clean_artist.lower() not in clean_hint.lower():
+        candidates.append(f"{clean_hint} {clean_artist}")
+    if clean_hint:
+        candidates.append(clean_hint)
+    if clean_title and clean_artist:
+        candidates.append(f"{clean_title} {clean_artist}")
     if clean_title:
         candidates.append(clean_title)
-        first_part = clean_search_text(title.split("-")[0])
+        first_part = clean_query_text(title.split("-")[0])
         if first_part and first_part.lower() != clean_title.lower():
-            if primary_artist:
-                candidates.append(f"{first_part} {primary_artist}")
+            if clean_artist:
+                candidates.append(f"{first_part} {clean_artist}")
             candidates.append(first_part)
-    if clean_stem and clean_stem.lower() not in {"song", "track", "audio", "music", "output"}:
-        # Avoid passing raw 11-char YouTube video IDs as search text
-        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", clean_stem):
-            candidates.append(clean_stem)
+    if (
+        clean_stem
+        and clean_stem.lower() not in {"song", "track", "audio", "music", "output"}
+        and not re.fullmatch(r"[A-Za-z0-9_-]{11}", audio_path.stem)
+    ):
+        candidates.append(clean_stem)
 
     seen: set[str] = set()
     unique: list[str] = []
@@ -155,7 +200,7 @@ def _build_candidate_queries(
         if key and key not in seen:
             seen.add(key)
             unique.append(q)
-    return unique
+    return unique, expected_title, clean_artist
 
 
 def search_lrclib(query: str, timeout: float = 8.0) -> list[dict[str, Any]]:
@@ -212,19 +257,9 @@ def search_simpmusic(
     return []
 
 
-def _extract_simpmusic_texts(item: dict[str, Any]) -> tuple[str | None, str | None]:
-    synced = (
-        item.get("syncedLyrics")
-        or item.get("synced")
-        or item.get("lrc")
-        or ""
-    )
-    plain = (
-        item.get("plainLyrics")
-        or item.get("plainLyric")
-        or item.get("plain")
-        or ""
-    )
+def _extract_provider_texts(item: dict[str, Any]) -> tuple[str | None, str | None]:
+    synced = item.get("syncedLyrics") or item.get("synced") or item.get("lrc") or ""
+    plain = item.get("plainLyrics") or item.get("plainLyric") or item.get("plain") or ""
     synced_str = str(synced).strip() if synced else None
     plain_str = str(plain).strip() if plain else None
     return synced_str or None, plain_str or None
@@ -232,40 +267,66 @@ def _extract_simpmusic_texts(item: dict[str, Any]) -> tuple[str | None, str | No
 
 def _pick_best_match(
     results: list[dict[str, Any]],
+    *,
+    expected_title: str = "",
+    expected_artist: str = "",
+    raw_context_title: str = "",
     target_duration: float = 0.0,
+    max_duration_diff: float = MAX_DURATION_DIFF_SECONDS,
 ) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Choose the best result, preferring Latin/Hinglish synced lyrics over Devanagari."""
-    synced_candidates: list[tuple[int, int, float, int, str, dict[str, Any]]] = []
-    plain_candidates: list[tuple[int, int, float, str, dict[str, Any]]] = []
+    """Select the highest-confidence lyrics match using strict title + artist + <=15s duration check.
+
+    Prefers Latin/Hinglish (tier 0) -> Devanagari (tier 1, transliterated to Hinglish) -> other scripts,
+    and within the same script tier prioritizes closest track duration + highest title/artist match score.
+    Returns `(None, None, None)` if no candidate passes strict validation.
+    """
+    # Tuple key: (script_tier, round_dur_diff, -match_score, -non_empty_lines, text, item)
+    synced_candidates: list[tuple[int, float, float, int, str, dict[str, Any]]] = []
+    plain_candidates: list[tuple[int, float, float, str, dict[str, Any]]] = []
 
     for item in results:
         if not isinstance(item, dict):
             continue
-        dur = float(item.get("duration") or item.get("durationSeconds") or 0.0)
-        dur_diff = abs(dur - target_duration) if (target_duration > 0.0 and dur > 0.0) else 0.0
-        if target_duration <= 0.0 or dur <= 0.0:
-            dur_bucket = 0
-        elif dur_diff <= 10.0:
-            dur_bucket = 0
-        elif dur_diff <= 25.0:
-            dur_bucket = 1
-        else:
-            dur_bucket = 2
 
-        synced, plain = _extract_simpmusic_texts(item)
+        cand_title = str(item.get("trackName") or item.get("title") or item.get("name") or "").strip()
+        cand_artist = str(item.get("artistName") or item.get("artist") or "").strip()
+        cand_dur = float(item.get("duration") or item.get("durationSeconds") or 0.0)
+
+        # Enforce strict title + artist + <=15s duration gate when candidate metadata is present
+        if expected_title and cand_title:
+            accepted, match_score, dur_diff = score_track_candidate(
+                expected_title=expected_title,
+                expected_artist=expected_artist,
+                expected_duration=target_duration,
+                cand_title=cand_title,
+                cand_artist=cand_artist,
+                cand_duration=cand_dur,
+                raw_context_title=raw_context_title,
+                max_duration_diff=max_duration_diff,
+            )
+            if not accepted:
+                continue
+        else:
+            dur_diff = abs(cand_dur - target_duration) if (target_duration > 0.0 and cand_dur > 0.0) else 0.0
+            if target_duration > 0.0 and cand_dur > 0.0 and dur_diff > max_duration_diff:
+                continue
+            match_score = 0.5
+
+        synced, plain = _extract_provider_texts(item)
         if synced:
             parsed = parse_lrc_text(synced)
             non_empty = sum(1 for ln in parsed if ln.text)
             if non_empty > 0:
-                is_dev = 1 if has_devanagari(synced) else 0
-                tier = is_dev if dur_bucket <= 1 else (2 + is_dev)
-                synced_candidates.append((tier, dur_bucket, dur_diff, -non_empty, synced, item))
+                s_tier = script_preference_tier(synced)
+                # Prefer closest duration within 3s buckets, then best title/artist match
+                dur_rank = round(dur_diff / 2.0) * 2.0
+                synced_candidates.append((s_tier, dur_rank, -match_score, -non_empty, synced, item))
                 continue
 
         if plain:
-            is_dev = 1 if has_devanagari(plain) else 0
-            tier = is_dev if dur_bucket <= 1 else (2 + is_dev)
-            plain_candidates.append((tier, dur_bucket, dur_diff, plain, item))
+            s_tier = script_preference_tier(plain)
+            dur_rank = round(dur_diff / 2.0) * 2.0
+            plain_candidates.append((s_tier, dur_rank, -match_score, plain, item))
 
     if synced_candidates:
         synced_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
@@ -293,17 +354,36 @@ def _ensure_hinglish_lrc(raw: str, cache_path: Path | None = None) -> tuple[str,
     return converted, True
 
 
-def _cache_and_build_synced(raw_lrc: str, audio_path: Path, source_name: str) -> LyricsData | None:
+def _resolve_cache_lrc_path(
+    audio_path: Path,
+    cache_dir: Path | None = None,
+    cache_key: str | None = None,
+) -> Path:
+    """Return strict cache path keyed by `cache_key` (exact video_id or file hash)."""
+    safe_key = _sanitize_cache_key(cache_key)
+    if cache_dir is not None and safe_key:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir / f"{safe_key}.lrc"
+    return audio_path.with_suffix(".lrc")
+
+
+def _cache_and_build_synced(
+    raw_lrc: str,
+    *,
+    cache_path: Path,
+    source_name: str,
+) -> LyricsData | None:
     converted = transliterate_lrc_text(raw_lrc) if has_devanagari(raw_lrc) else raw_lrc.rstrip() + "\n"
     parsed = parse_lrc_text(converted)
     if not parsed:
         return None
-    cache_path = audio_path.with_suffix(".lrc")
+    saved_path: Path | None = cache_path
     try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(converted, encoding="utf-8")
     except OSError:
-        cache_path = None
-    return LyricsData(lines=parsed, source=source_name, path=cache_path)
+        saved_path = None
+    return LyricsData(lines=parsed, source=source_name, path=saved_path)
 
 
 def _build_plain(raw_plain: str, source_name: str) -> LyricsData | None:
@@ -321,11 +401,14 @@ def resolve_lyrics(
     artist: str = "",
     duration: float = 0.0,
     query: str | None = None,
+    force_refetch: bool = False,
     video_id: str | None = None,
+    cache_dir: Path | None = None,
+    cache_key: str | None = None,
     fetch_online: bool = True,
     timeout: float = 8.0,
 ) -> LyricsData:
-    """Resolve Hinglish lyrics via: Local .lrc -> LRCLIB -> SimpMusic -> YouTube Music."""
+    """Resolve strictly matched Hinglish lyrics with per-video_id / per-hash caching."""
     # 1a. Explicit --lyrics file
     if lyrics_path is not None:
         lp = Path(lyrics_path).expanduser().resolve()
@@ -340,10 +423,18 @@ def resolve_lyrics(
                 plain_data.path = lp
                 return plain_data
 
-    # 1b. Local sibling .lrc cache (skip if user explicitly passed --query)
-    if not query:
-        local = find_local_lrc(audio_path)
-        if local is not None:
+    cache_lrc_path = _resolve_cache_lrc_path(audio_path, cache_dir=cache_dir, cache_key=cache_key)
+
+    # 1b. Strict per-song cache (or manual sibling .lrc next to local audio) unless explicitly overridden
+    if not force_refetch:
+        candidates_to_check: list[Path] = []
+        if cache_lrc_path.exists():
+            candidates_to_check.append(cache_lrc_path)
+        sibling = find_local_lrc(audio_path)
+        if sibling is not None and sibling not in candidates_to_check:
+            candidates_to_check.append(sibling)
+
+        for local in candidates_to_check:
             raw = local.read_text(encoding="utf-8", errors="replace")
             raw, _ = _ensure_hinglish_lrc(raw, cache_path=local)
             parsed = parse_lrc_text(raw)
@@ -357,13 +448,15 @@ def resolve_lyrics(
     if not fetch_online:
         return LyricsData(source="none")
 
-    queries = _build_candidate_queries(audio_path, title=title, artist=artist, explicit_query=query)
-    primary_query = queries[0] if queries else clean_search_text(title or audio_path.stem)
+    queries, expected_title, expected_artist = _build_candidate_queries(
+        audio_path, title=title, artist=artist, hint_query=query
+    )
+    primary_query = queries[0] if queries else expected_title
 
-    best_dev_synced: tuple[str, str] | None = None  # (raw_lrc, source_label)
-    best_plain: tuple[str, str] | None = None       # (raw_plain, source_label)
+    best_fallback_synced: tuple[int, str, str] | None = None  # (script_tier, raw_lrc, source_label)
+    best_plain: tuple[int, str, str] | None = None            # (script_tier, raw_plain, source_label)
 
-    # 2. Provider: LRCLIB (prefer native Latin/Hinglish synced)
+    # 2. Provider: LRCLIB (strict title + artist + <=15s duration gate; prefer Latin/Hinglish)
     for candidate_q in queries:
         try:
             results = search_lrclib(candidate_q, timeout=timeout)
@@ -372,54 +465,80 @@ def resolve_lyrics(
         if not results:
             continue
 
-        synced_text, plain_text, _ = _pick_best_match(results, target_duration=duration)
+        synced_text, plain_text, _ = _pick_best_match(
+            results,
+            expected_title=expected_title,
+            expected_artist=expected_artist,
+            raw_context_title=title,
+            target_duration=duration,
+        )
         if synced_text:
-            if not has_devanagari(synced_text):
-                built = _cache_and_build_synced(synced_text, audio_path, "LRCLIB")
+            s_tier = script_preference_tier(synced_text)
+            if s_tier == 0:
+                built = _cache_and_build_synced(synced_text, cache_path=cache_lrc_path, source_name="LRCLIB")
                 if built:
                     return built
-            elif best_dev_synced is None:
-                best_dev_synced = (synced_text, "LRCLIB · Hinglish")
-        elif plain_text and best_plain is None:
-            best_plain = (plain_text, "LRCLIB · plain")
+            elif best_fallback_synced is None or s_tier < best_fallback_synced[0]:
+                label = "LRCLIB · Hinglish" if s_tier == 1 else "LRCLIB"
+                best_fallback_synced = (s_tier, synced_text, label)
+        elif plain_text:
+            s_tier = script_preference_tier(plain_text)
+            if best_plain is None or s_tier < best_plain[0]:
+                best_plain = (s_tier, plain_text, "LRCLIB · plain")
 
-    # 3. Provider fallback: SimpMusic Lyrics API
+    # 3. Provider fallback: SimpMusic Lyrics API (same strict duration/title validation)
     simp_results = search_simpmusic(video_id=video_id, query=primary_query, timeout=min(6.0, timeout))
     if simp_results:
-        synced_text, plain_text, _ = _pick_best_match(simp_results, target_duration=duration)
+        synced_text, plain_text, _ = _pick_best_match(
+            simp_results,
+            expected_title=expected_title,
+            expected_artist=expected_artist,
+            raw_context_title=title,
+            target_duration=duration,
+        )
         if synced_text:
-            if not has_devanagari(synced_text):
-                built = _cache_and_build_synced(synced_text, audio_path, "SimpMusic")
+            s_tier = script_preference_tier(synced_text)
+            if s_tier == 0:
+                built = _cache_and_build_synced(synced_text, cache_path=cache_lrc_path, source_name="SimpMusic")
                 if built:
                     return built
-            elif best_dev_synced is None:
-                best_dev_synced = (synced_text, "SimpMusic · Hinglish")
-        elif plain_text and best_plain is None:
-            best_plain = (plain_text, "SimpMusic · plain")
+            elif best_fallback_synced is None or s_tier < best_fallback_synced[0]:
+                label = "SimpMusic · Hinglish" if s_tier == 1 else "SimpMusic"
+                best_fallback_synced = (s_tier, synced_text, label)
+        elif plain_text:
+            s_tier = script_preference_tier(plain_text)
+            if best_plain is None or s_tier < best_plain[0]:
+                best_plain = (s_tier, plain_text, "SimpMusic · plain")
 
-    # If we found Devanagari synced lyrics from LRCLIB or SimpMusic, transliterate & cache now
-    if best_dev_synced is not None:
-        raw_lrc, label = best_dev_synced
-        built = _cache_and_build_synced(raw_lrc, audio_path, label)
+    # Accept Devanagari synced match (transliterated cleanly to Hinglish) over non-Latin/plain
+    if best_fallback_synced is not None and best_fallback_synced[0] <= 1:
+        _, raw_lrc, label = best_fallback_synced
+        built = _cache_and_build_synced(raw_lrc, cache_path=cache_lrc_path, source_name=label)
         if built:
             return built
 
-    # 4. Final fallback: YouTube Music native lyrics via ytmusicapi.get_lyrics()
-    yt_synced, yt_plain = fetch_ytmusic_lyrics(video_id=video_id, query=primary_query)
-    if yt_synced:
-        label = "YTMusic · Hinglish" if has_devanagari(yt_synced) else "YTMusic"
-        built = _cache_and_build_synced(yt_synced, audio_path, label)
-        if built:
-            return built
-    if yt_plain and best_plain is None:
-        best_plain = (yt_plain, "YTMusic · plain")
+    # 4. Final fallback: YouTube Music native lyrics (only when we have a verified video_id so it never guesses a wrong song)
+    if video_id:
+        yt_synced, yt_plain = fetch_ytmusic_lyrics(video_id=video_id)
+        if yt_synced:
+            s_tier = script_preference_tier(yt_synced)
+            if s_tier <= 1:
+                label = "YTMusic · Hinglish" if has_devanagari(yt_synced) else "YTMusic"
+                built = _cache_and_build_synced(yt_synced, cache_path=cache_lrc_path, source_name=label)
+                if built:
+                    return built
+        if yt_plain:
+            s_tier = script_preference_tier(yt_plain)
+            if best_plain is None or s_tier < best_plain[0]:
+                best_plain = (s_tier, yt_plain, "YTMusic · plain")
 
-    if best_plain is not None:
-        raw_plain, label = best_plain
+    if best_plain is not None and best_plain[0] <= 1:
+        _, raw_plain, label = best_plain
         plain_data = _build_plain(raw_plain, label)
         if plain_data:
             return plain_data
 
+    # Refuse to load mismatched / wrong-script songs: return clean empty state
     return LyricsData(source="none")
 
 
